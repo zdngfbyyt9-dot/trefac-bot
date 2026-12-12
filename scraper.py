@@ -6,7 +6,10 @@ import requests
 from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
-BASE_TARGET_URL = "https://www.trefac.jp/store/search/?sort=new"
+
+# ブラウザで絞り込んだトレファクの検索結果URLに変更可能
+BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
+
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
 MAX_ITEMS_PER_RUN = 150     # 1回の実行で相場調査する最大件数
