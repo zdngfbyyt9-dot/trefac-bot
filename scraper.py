@@ -13,19 +13,20 @@ BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
 NOTIFIED_CACHE_FILE = "notified_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
-MAX_BUY_PRICE = 10000          # トレファク仕入値 10,000円以下のみ調査
-TARGET_PROFIT_DIFF = 5000      # 最低1件見つかるまで探し続ける目標差額（5,000円以上）
-MIN_PRICE_DIFF = 2000          # 通常通知する最低差額（2,000円以上）
-ALWAYS_NOTIFY_BEST_FALLBACK = True  # 5,000円以上が0件でも、最大差額の候補を1件は通知する
-INITIAL_MAX_ITEMS = 80         # 最初の目標調査件数
-HARD_MAX_ITEMS = 500           # 5,000円以上が見つかるまで粘る絶対上限件数
-TOTAL_PAGE_POOL = 150          # ランダム巡回するページ番号の上限（1〜150ページ）
-MAX_PAGES_PER_RUN = 60         # 1回の実行で巡回する最大ページ数
-MAX_RUNTIME_SEC = 720          # 経過時間上限（12分＝720秒で安全に終了）
-SLEEP_SEC = 0.25               # リクエスト間の待機秒数
-MAX_NOTIFY_ITEMS = 10          # 1回の実行でDiscordに載せる最大候補数
-REQUIRE_MODEL_MATCH = False    # Trueにすると「モデル語一致0件」の候補を通知しない
-SKIP_DIFF_CATEGORY = True      # Trueにすると「別カテゴリ」の候補を通知しない
+MAX_BUY_PRICE = 10000              # トレファク仕入値 10,000円以下のみ調査
+TARGET_PROFIT_DIFF = 5000          # 目標差額（5,000円以上）
+MIN_PRICE_DIFF = 2000              # 通常通知する最低差額（2,000円以上）
+ALWAYS_NOTIFY_BEST_FALLBACK = True # 5,000円以上が0件でも、最大差額の候補を1件は通知する
+INITIAL_MAX_ITEMS = 160            # 最低調査時間後の目標調査件数
+HARD_MAX_ITEMS = 600               # 1回の実行で調査する絶対上限件数
+TOTAL_PAGE_POOL = 150              # ランダム巡回するページ番号の上限（1〜150ページ）
+MAX_PAGES_PER_RUN = 80             # 1回の実行で巡回する最大ページ数
+MIN_RUNTIME_SEC = 600              # 最低調査時間（10分＝600秒は必ず調べる）
+MAX_RUNTIME_SEC = 720              # 経過時間上限（12分＝720秒で安全に終了）
+SLEEP_SEC = 0.25                   # リクエスト間の待機秒数
+MAX_NOTIFY_ITEMS = 10              # 1回の実行でDiscordに載せる最大候補数
+REQUIRE_MODEL_MATCH = False        # Trueにすると「モデル語一致0件」の候補を通知しない
+SKIP_DIFF_CATEGORY = True          # Trueにすると「別カテゴリ」の候補を通知しない
 
 HEADERS = {
     "User-Agent": (
@@ -68,11 +69,11 @@ NOISE_WORDS = {
     "プライバシーポリシー", "ヘルプ", "ガイド", "トレファク", "トレジャーファクトリー",
     "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン",
     "レッド", "ブルー", "グリーン", "イエロー", "ピンク", "パープル",
-    "オレンジ", "ゴールド", "シルバー"
+    "オレンジ", "ゴールド", "シルバー",
 }
 
 UI_PHRASE_PATTERN = re.compile(
-    r'(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー)'
+    r"(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー)"
 )
 
 
@@ -121,10 +122,7 @@ def save_checked_pages(page_set, filepath=CHECKED_PAGES_FILE):
 
 
 def plan_pages_to_visit(checked_pages):
-    """
-    1ページ目（新着）は毎回必ず先頭に入れ、
-    2ページ目以降は未調査ページからランダムに選んで巡回する
-    """
+    """1ページ目（新着）を毎回先頭に置き、2ページ目以降は未調査ページからランダム選出する"""
     other_pages = list(range(2, TOTAL_PAGE_POOL + 1))
     unchecked = [p for p in other_pages if p not in checked_pages]
 
@@ -156,12 +154,12 @@ def build_page_url(base_url, page_num):
 def clean_search_keyword(title):
     kw = title or ""
     kw = UI_PHRASE_PATTERN.sub(" ", kw)
-    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
-    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'[¥￥]', ' ', kw)
-    kw = re.sub(r'\s+', ' ', kw).strip()
+    kw = re.sub(r"\b(?:SALE|NEW)\b", " ", kw, flags=re.IGNORECASE)
+    kw = re.sub(r"(?:レディース|メンズ|キッズ|ユニセックス)", " ", kw)
+    kw = re.sub(r"サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+", " ", kw, flags=re.IGNORECASE)
+    kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
+    kw = re.sub(r"[¥￥]", " ", kw)
+    kw = re.sub(r"\s+", " ", kw).strip()
     return kw[:35]
 
 
@@ -177,7 +175,7 @@ def detect_category_group(text):
 
 def tokenize_clean(text, exclude_category_words=False):
     cleaned_src = UI_PHRASE_PATTERN.sub(" ", text or "")
-    raw_tokens = re.findall(r'[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned_src)
+    raw_tokens = re.findall(r"[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}", cleaned_src)
     tokens = []
     for t in raw_tokens:
         low = t.strip(".").lower()
@@ -185,7 +183,7 @@ def tokenize_clean(text, exclude_category_words=False):
             continue
         if exclude_category_words and low in ALL_CATEGORY_WORDS:
             continue
-        if re.fullmatch(r'\d+', low):
+        if re.fullmatch(r"\d+", low):
             continue
         if low not in tokens:
             tokens.append(low)
@@ -193,6 +191,7 @@ def tokenize_clean(text, exclude_category_words=False):
 
 
 def extract_model_tokens(source_title, detail_text=""):
+    """一般カテゴリ語を除外し、モデル名・型番・固有語らしいトークンを抽出する"""
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
     base_set = set(tokenize_clean(source_title, exclude_category_words=False))
     detail_model_candidates = tokenize_clean(detail_text, exclude_category_words=True)
@@ -287,7 +286,7 @@ def fetch_trefac_detail_info(item_element, item_page_url):
                     if w in page_text and w not in hints:
                         hints.append(w)
 
-            model_codes = re.findall(r'\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b', page_text)
+            model_codes = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b", page_text)
             for code in model_codes[:8]:
                 if code not in hints and not UI_PHRASE_PATTERN.search(code):
                     hints.append(code)
@@ -313,9 +312,9 @@ def extract_yahoo_items_from_html(html_text):
 
         own_text = " ".join(a.get_text().split())
         parent_text = " ".join(a.parent.get_text().split()) if a.parent else ""
-        text = parent_text if re.search(r'[\d,]+\s*円', parent_text) else own_text
+        text = parent_text if re.search(r"[\d,]+\s*円", parent_text) else own_text
 
-        m = re.search(r'([\d,]+)\s*円', text)
+        m = re.search(r"([\d,]+)\s*円", text)
         if not m:
             continue
 
@@ -326,7 +325,7 @@ def extract_yahoo_items_from_html(html_text):
 
     fallback_prices = []
     for el in soup.select(".Price__value"):
-        m = re.search(r'([\d,]+)\s*円', el.get_text())
+        m = re.search(r"([\d,]+)\s*円", el.get_text())
         if m:
             val = int(m.group(1).replace(",", ""))
             if 500 <= val <= 300000:
@@ -355,7 +354,6 @@ def calc_trimmed_median(prices):
 
 
 def calc_upper_band_price(prices):
-    """上位側（約75パーセンタイル）の相場目安を返す"""
     if not prices:
         return 0
     s = sorted(prices)
@@ -458,7 +456,7 @@ def extract_mercari_prices_from_page(page):
     }""")
 
     for block in blocks:
-        for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', block):
+        for m in re.findall(r"(?:¥|￥)\s*([\d,]{3,7})", block):
             val = int(m.replace(",", ""))
             if 800 <= val <= 250000:
                 prices.append(val)
@@ -540,15 +538,15 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
 def extract_title(text, price_str):
     before_price = text.split(price_str)[0].strip()
     before_price = UI_PHRASE_PATTERN.sub(" ", before_price).strip()
-    before_price = re.sub(r'^NEW\s*', '', before_price).strip()
-    before_price = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?\S*', '', before_price, flags=re.IGNORECASE).strip()
+    before_price = re.sub(r"^NEW\s*", "", before_price).strip()
+    before_price = re.sub(r"サイズ\s*[:：]\s*(?:SIZE\s*)?\S*", "", before_price, flags=re.IGNORECASE).strip()
     before_price = re.sub(
-        r'^(?!(?:L\.L\.|D\.A\.|A\.P\.C\.))(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+',
-        '',
+        r"^(?!(?:L\.L\.|D\.A\.|A\.P\.C\.))(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+",
+        "",
         before_price,
     ).strip()
-    before_price = re.sub(r'[¥￥]\s*$', '', before_price).strip()
-    before_price = re.sub(r'\s+', ' ', before_price).strip()
+    before_price = re.sub(r"[¥￥]\s*$", "", before_price).strip()
+    before_price = re.sub(r"\s+", " ", before_price).strip()
     return before_price[:40]
 
 
@@ -609,7 +607,7 @@ def send_discord_hits(hits):
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    header = "🚨 **トレファク仕入候補（5,000円以上優先探索）**\n\n"
+    header = "🚨 **トレファク仕入候補（最低10分調査・5,000円以上優先）**\n\n"
     chunks = []
     current = header
 
@@ -634,6 +632,19 @@ def send_discord_hits(hits):
             print(f"Discord通知送信例外: {e}")
 
 
+def should_stop_loop(elapsed, checked_count, found_5000_plus):
+    if elapsed >= MAX_RUNTIME_SEC:
+        print(f"最大経過時間（{MAX_RUNTIME_SEC}秒）に到達したため巡回を終了します")
+        return True
+    if checked_count >= HARD_MAX_ITEMS:
+        print(f"絶対調査上限（{HARD_MAX_ITEMS}件）に到達したため巡回を終了します")
+        return True
+    if elapsed >= MIN_RUNTIME_SEC and found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
+        print(f"最低10分（{MIN_RUNTIME_SEC}秒）調査完了＆5,000円以上確保のため巡回を終了します")
+        return True
+    return False
+
+
 def main():
     start_time = time.monotonic()
     notified_urls = load_notified_urls()
@@ -644,12 +655,12 @@ def main():
     print(f"今回の巡回ページ順（1ページ目固定＋未調査ランダム）: {visit_pages}")
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
-        f"目標差額: {TARGET_PROFIT_DIFF:,}円以上が1件出るまで粘り探索 "
-        f"（初期目安={INITIAL_MAX_ITEMS}件 / 粘り上限={HARD_MAX_ITEMS}件 / 時間上限={MAX_RUNTIME_SEC}秒）"
+        f"調査時間: 最低{MIN_RUNTIME_SEC}秒（10分）〜最大{MAX_RUNTIME_SEC}秒 / "
+        f"目標差額: {TARGET_PROFIT_DIFF:,}円以上"
     )
 
     hits = []
-    best_overall_candidate = None  # (diff, card_tuple)
+    best_overall_candidate = None
     found_5000_plus = False
     newly_notified_urls = set()
     newly_checked_pages = set()
@@ -678,17 +689,7 @@ def main():
         try:
             for page in visit_pages:
                 elapsed = time.monotonic() - start_time
-                if elapsed >= MAX_RUNTIME_SEC:
-                    print(f"時間上限（{MAX_RUNTIME_SEC}秒）に到達したため巡回を終了します")
-                    break
-
-                # 5,000円以上を1件以上見つけており、初期調査件数を超えたら終了
-                if found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
-                    print("5,000円以上の候補を1件以上確保できたため巡回を完了します")
-                    break
-
-                if checked_count >= HARD_MAX_ITEMS:
-                    print(f"絶対上限（{HARD_MAX_ITEMS}件）に到達したため巡回を終了します")
+                if should_stop_loop(elapsed, checked_count, found_5000_plus):
                     break
 
                 page_url = build_page_url(BASE_TARGET_URL, page)
@@ -706,7 +707,7 @@ def main():
                 items = soup.select("a[href*='/store/']")
                 print(
                     f"[page {page}] status={res.status_code}, リンク数={len(items)}件 "
-                    f"(経過:{int(elapsed)}s / 5000円以上:{found_5000_plus})"
+                    f"(経過:{int(elapsed)}s / 最低600s / 5000円以上:{found_5000_plus})"
                 )
 
                 if not items:
@@ -719,11 +720,7 @@ def main():
 
                 for item in items:
                     elapsed = time.monotonic() - start_time
-                    if elapsed >= MAX_RUNTIME_SEC:
-                        break
-                    if found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
-                        break
-                    if checked_count >= HARD_MAX_ITEMS:
+                    if should_stop_loop(elapsed, checked_count, found_5000_plus):
                         break
 
                     href = item.get("href", "")
@@ -739,9 +736,9 @@ def main():
 
                     own_text = " ".join(item.get_text().split())
                     parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
-                    combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
+                    combined_text = parent_text if re.search(r"[\d,]+\s*(?:円|税込)", parent_text) else own_text
 
-                    price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
+                    price_match = re.search(r"([\d,]+)\s*(?:円|税込)", combined_text)
                     if not price_match:
                         skipped_parse_count += 1
                         continue
@@ -783,7 +780,6 @@ def main():
                     yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
                     mercari_url = build_mercari_search_url(model_kw or base_kw)
 
-                    # 中央値基準と上位75%基準の両方で差額を確認（5,000円以上を逃さないため）
                     med_candidates = []
                     if mercari_sold > 0:
                         med_candidates.append(("メルカリ(売切)", mercari_sold))
@@ -795,7 +791,6 @@ def main():
                         ref_source, ref_price = max(med_candidates, key=lambda x: x[1])
                         trefac_cheaper_by = ref_price - buy_price
 
-                    # 中央値で5,000円に届かなくても、Yahoo上位75%で5,000円以上ならそちらも評価
                     if (trefac_cheaper_by is None or trefac_cheaper_by < TARGET_PROFIT_DIFF) and yahoo_upper75 > 0:
                         upper_diff = yahoo_upper75 - buy_price
                         if upper_diff >= TARGET_PROFIT_DIFF and (
@@ -857,7 +852,6 @@ def main():
         finally:
             browser.close()
 
-    # 5,000円以上が1件も見つからなかった場合でも、最大差額の候補を1件は通知する救済処理
     if not found_5000_plus and ALWAYS_NOTIFY_BEST_FALLBACK and best_overall_candidate is not None:
         best_diff, best_payload = best_overall_candidate
         if best_payload["full_url"] not in newly_notified_urls and best_diff > 0:
@@ -885,4 +879,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()  
