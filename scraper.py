@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -8,12 +9,14 @@ from playwright.sync_api import sync_playwright
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
+NOTIFIED_CACHE_FILE = "notified_urls.json"
 
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
 MAX_ITEMS_PER_RUN = 30      # 1回の実行で相場調査する最大件数
 MAX_PAGES = 15              # 最大何ページ目まで巡回するか
 SLEEP_SEC = 0.6             # リクエスト間の待機秒数
+MAX_NOTIFY_ITEMS = 8        # 1回の実行でDiscordに載せる最大候補数
 
 HEADERS = {
     "User-Agent": (
@@ -28,6 +31,29 @@ MERCARI_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/126.0.0.0 Safari/537.36"
 )
+
+
+def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
+    if not os.path.exists(filepath):
+        return set()
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return set(str(u) for u in data)
+    except Exception as e:
+        print(f"通知済み履歴の読み込みエラー（新規開始）: {e}")
+    return set()
+
+
+def save_notified_urls(url_set, filepath=NOTIFIED_CACHE_FILE):
+    try:
+        # 肥大化防止のため最新2,000件まで保持
+        trimmed = sorted(url_set)[-2000:]
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(trimmed, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"通知済み履歴の保存エラー: {e}")
 
 
 def build_page_url(base_url, page_num):
@@ -52,7 +78,6 @@ def clean_search_keyword(title):
 
 
 def extract_match_tokens(title):
-    """サイズ・性別・SALEなどのノイズを除いた、商品自体を特定するための語群"""
     cleaned = clean_search_keyword(title)
     raw_tokens = re.findall(r'[A-Za-z0-9\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned)
     ignore_tokens = {"sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ", "ユニセックス"}
@@ -109,7 +134,6 @@ def extract_trefac_image_url(item_element, item_page_url):
 
 
 def extract_yahoo_items_from_html(html_text):
-    """Yahoo!フリマ検索結果から (価格, 商品URL, テキスト) のリストを抽出する"""
     soup = BeautifulSoup(html_text, "html.parser")
     items = []
     seen_urls = set()
@@ -154,12 +178,10 @@ def extract_yahoo_items_from_html(html_text):
 
 
 def find_best_matching_yahoo_item(yahoo_items, target_median, source_title):
-    """タイトル語の一致数を最優先し、同じ一致数なら中央値に近い商品を1件選ぶ"""
     if not yahoo_items or target_median <= 0:
         return ""
 
     tokens = extract_match_tokens(source_title)
-
     scored = []
     for price, url, text_lower in yahoo_items:
         matched = [t for t in tokens if t in text_lower]
@@ -167,7 +189,6 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title):
         price_diff = abs(price - target_median)
         scored.append((hit_count, price_diff, price, url, matched))
 
-    # 一致語が1つ以上あるものを優先
     matched_only = [s for s in scored if s[0] > 0]
     pool = matched_only if matched_only else scored
 
@@ -267,10 +288,48 @@ def extract_title(text, price_str):
     return before_price[:40]
 
 
+def send_discord_hits(hits):
+    if not hits:
+        print("Discord通知: 新規対象候補0件のため送信スキップ")
+        return
+    if not WEBHOOK_URL.startswith("http"):
+        print("Discord通知: DISCORD_WEBHOOK が未設定のため送信スキップ")
+        return
+
+    header = "🚨 **【トレファクが2,000円以上安い候補】**\n\n"
+    chunks = []
+    current = header
+
+    for item_text in hits[:MAX_NOTIFY_ITEMS]:
+        block = item_text + "\n\n---\n\n"
+        if len(current) + len(block) > 1900:
+            chunks.append(current.rstrip("-\n "))
+            current = header + block
+        else:
+            current += block
+
+    if current.strip() and current.strip() != header.strip():
+        chunks.append(current.rstrip("-\n "))
+
+    for idx, msg in enumerate(chunks, start=1):
+        try:
+            res = requests.post(WEBHOOK_URL, json={"content": msg}, timeout=15)
+            print(f"Discord通知 [{idx}/{len(chunks)}] status={res.status_code}")
+            if res.status_code >= 400:
+                print(f"Discord通知エラー本文: {res.text[:300]}")
+        except Exception as e:
+            print(f"Discord通知送信例外: {e}")
+
+
 def main():
+    notified_urls = load_notified_urls()
+    print(f"通知済み履歴読み込み: {len(notified_urls)}件")
+
     hits = []
+    newly_notified_urls = set()
     seen_urls = set()
     checked_count = 0
+    already_notified_count = 0
     over_budget_count = 0
     skipped_parse_count = 0
 
@@ -331,6 +390,10 @@ def main():
 
                     seen_urls.add(full_url)
                     new_items_in_page += 1
+
+                    if full_url in notified_urls:
+                        already_notified_count += 1
+                        continue
 
                     own_text = " ".join(item.get_text().split())
                     parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
@@ -398,6 +461,7 @@ def main():
                             f"Yahoo!フリマ相場: {yahoo_sold:,}円 / メルカリ売切相場: {mercari_sold:,}円\n"
                             f"{link_text}"
                         )
+                        newly_notified_urls.add(full_url)
 
                 if new_items_in_page == 0:
                     break
@@ -407,13 +471,15 @@ def main():
             browser.close()
 
     print(
-        f"集計完了: 相場調査={checked_count}件 / 10,000円超除外={over_budget_count}件 / "
-        f"抽出対象外={skipped_parse_count}件 / 通知候補={len(hits)}件"
+        f"集計完了: 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
+        f"10,000円超除外={over_budget_count}件 / 抽出対象外={skipped_parse_count}件 / "
+        f"新規通知候補={len(hits)}件"
     )
 
-    if hits and WEBHOOK_URL.startswith("http"):
-        message = "🚨 **【トレファクが2,000円以上安い候補】**\n\n" + "\n\n---\n\n".join(hits[:8])
-        requests.post(WEBHOOK_URL, json={"content": message})
+    if hits:
+        send_discord_hits(hits)
+        notified_urls.update(newly_notified_urls)
+        save_notified_urls(notified_urls)
 
 
 if __name__ == "__main__":
