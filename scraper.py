@@ -6,14 +6,28 @@ import requests
 from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
-TARGET_URL = "https://www.trefac.jp/store/search/?sort=new"
+
+# ブラウザで「10,000円以下」や狙いたい条件で絞り込んだ検索結果URLを貼る
+# 例: "https://www.trefac.jp/store/search/?sort=new"
+BASE_TARGET_URL = "https://www.trefac.jp/store/search/?sort=new"
+
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
-MIN_PRICE_DIFF = 2000       # フリマ売切相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 25
+MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
+MAX_ITEMS_PER_RUN = 150     # 1回の実行で相場調査する最大件数
+MAX_PAGES = 30              # 最大何ページ目まで巡回するか
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 }
+
+def build_page_url(base_url, page_num):
+    if page_num <= 1:
+        return base_url
+    parsed = urllib.parse.urlparse(base_url)
+    query = urllib.parse.parse_qs(parsed.query)
+    query["page"] = [str(page_num)]
+    new_query = urllib.parse.urlencode(query, doseq=True)
+    return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
 
 def extract_prices_from_html(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
@@ -34,15 +48,25 @@ def extract_prices_from_html(html_text):
 
     return prices
 
+def calc_trimmed_median(prices):
+    if not prices:
+        return 0
+    prices = sorted(prices)
+    n = len(prices)
+    if n >= 10:
+        cut = max(1, int(n * 0.2))
+        trimmed = prices[cut:n - cut]
+        if trimmed:
+            prices = trimmed
+    return prices[len(prices) // 2]
+
 def get_sold_median_price(site_name, url):
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         prices = extract_prices_from_html(res.text)
-        print(f"   -> {site_name}(sold) status={res.status_code}, hits={len(prices)}")
-        if not prices:
-            return 0
-        prices.sort()
-        return prices[len(prices) // 2]
+        med = calc_trimmed_median(prices)
+        print(f"   -> {site_name}(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
+        return med
     except Exception as e:
         print(f"   -> {site_name}(sold) error: {e}")
         return 0
@@ -65,76 +89,112 @@ def extract_title(text, price_str):
     return before_price[:40]
 
 def main():
-    res = requests.get(TARGET_URL, headers=HEADERS, timeout=15)
-    soup = BeautifulSoup(res.text, "html.parser")
-    items = soup.select("a[href*='/store/']")
     hits = []
     seen_urls = set()
     checked_count = 0
+    over_budget_count = 0
+    skipped_parse_count = 0
 
+    print(f"対象URL: {BASE_TARGET_URL}")
     print(
-        f"取得リンク総数: {len(items)}件 / 最大調査数: {MAX_ITEMS_PER_RUN}件 / "
-        f"上限仕入: {MAX_BUY_PRICE:,}円 / 相場がトレファクより高い差額条件: {MIN_PRICE_DIFF:,}円以上"
+        f"最大調査数: {MAX_ITEMS_PER_RUN}件 / 最大巡回ページ: {MAX_PAGES}ページ / "
+        f"上限仕入: {MAX_BUY_PRICE:,}円 / 差額条件: {MIN_PRICE_DIFF:,}円以上"
     )
 
-    for item in items:
+    for page in range(1, MAX_PAGES + 1):
         if checked_count >= MAX_ITEMS_PER_RUN:
             break
 
-        href = item.get("href", "")
-        full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
-        if not href or full_url in seen_urls:
-            continue
+        page_url = build_page_url(BASE_TARGET_URL, page)
+        try:
+            res = requests.get(page_url, headers=HEADERS, timeout=15)
+        except Exception as e:
+            print(f"[page {page}] 取得エラー: {e}")
+            break
 
-        own_text = " ".join(item.get_text().split())
-        parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
-        combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
+        soup = BeautifulSoup(res.text, "html.parser")
+        items = soup.select("a[href*='/store/']")
+        print(f"[page {page}] status={res.status_code}, リンク数={len(items)}件")
 
-        price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
-        if not price_match:
-            continue
+        if not items:
+            break
 
-        buy_price = int(price_match.group(1).replace(",", ""))
-        title = extract_title(combined_text, price_match.group(0))
+        new_items_in_page = 0
 
-        if not title or buy_price < 500 or buy_price > MAX_BUY_PRICE:
-            continue
+        for item in items:
+            if checked_count >= MAX_ITEMS_PER_RUN:
+                break
 
-        seen_urls.add(full_url)
-        checked_count += 1
+            href = item.get("href", "")
+            full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+            if not href or full_url in seen_urls:
+                continue
 
-        mercari_sold = get_mercari_sold_price(title)
-        time.sleep(1.0)
-        yahoo_sold = get_yahoo_fleamarket_sold_price(title)
-        time.sleep(1.0)
+            seen_urls.add(full_url)
+            new_items_in_page += 1
 
-        # メルカリ・Yahoo!フリマの売れた履歴のうち取れた方を基準にする
-        valid_prices = []
-        if mercari_sold > 0:
-            valid_prices.append(("メルカリ(売切)", mercari_sold))
-        if yahoo_sold > 0:
-            valid_prices.append(("Yahoo!フリマ(売切)", yahoo_sold))
+            own_text = " ".join(item.get_text().split())
+            parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
+            combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
 
-        if valid_prices:
-            ref_source, ref_price = max(valid_prices, key=lambda x: x[1])
-            # フリマ相場 - トレファク仕入値（プラスが大きいほどトレファクが安い）
-            trefac_cheaper_by = ref_price - buy_price
-        else:
-            ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
+            price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
+            if not price_match:
+                skipped_parse_count += 1
+                continue
 
-        print(
-            f"[{checked_count}] {title} | トレファク:{buy_price}円 | "
-            f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
-            f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
-        )
+            buy_price = int(price_match.group(1).replace(",", ""))
+            title = extract_title(combined_text, price_match.group(0))
 
-        if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-            hits.append(
-                f"**{title}**\n"
-                f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
-                f"{ref_source}売切相場: {ref_price:,}円\n"
-                f"{full_url}"
+            if not title or buy_price < 500:
+                skipped_parse_count += 1
+                continue
+
+            if buy_price > MAX_BUY_PRICE:
+                over_budget_count += 1
+                continue
+
+            checked_count += 1
+
+            mercari_sold = get_mercari_sold_price(title)
+            time.sleep(0.8)
+            yahoo_sold = get_yahoo_fleamarket_sold_price(title)
+            time.sleep(0.8)
+
+            valid_prices = []
+            if mercari_sold > 0:
+                valid_prices.append(("メルカリ(売切)", mercari_sold))
+            if yahoo_sold > 0:
+                valid_prices.append(("Yahoo!フリマ(売切)", yahoo_sold))
+
+            if valid_prices:
+                ref_source, ref_price = max(valid_prices, key=lambda x: x[1])
+                trefac_cheaper_by = ref_price - buy_price
+            else:
+                ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
+
+            print(
+                f"[{checked_count}] {title} | トレファク:{buy_price}円 | "
+                f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
+                f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
             )
+
+            if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
+                hits.append(
+                    f"**{title}**\n"
+                    f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
+                    f"{ref_source}売切相場: {ref_price:,}円\n"
+                    f"{full_url}"
+                )
+
+        if new_items_in_page == 0:
+            break
+
+        time.sleep(0.8)
+
+    print(
+        f"集計完了: 相場調査={checked_count}件 / 10,000円超除外={over_budget_count}件 / "
+        f"抽出対象外={skipped_parse_count}件 / 通知候補={len(hits)}件"
+    )
 
     if hits and WEBHOOK_URL.startswith("http"):
         message = "🚨 **【トレファクが2,000円以上安い候補】**\n\n" + "\n\n---\n\n".join(hits[:8])
