@@ -7,13 +7,19 @@ from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
+
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 50      # 1回の実行で相場調査する最大件数（時間短縮のため調整可）
+MAX_ITEMS_PER_RUN = 50      # 1回の実行で相場調査する最大件数
 MAX_PAGES = 15              # 最大何ページ目まで巡回するか
+SLEEP_SEC = 0.6             # リクエスト間の待機秒数
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+    ),
+    "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8",
 }
 
 def build_page_url(base_url, page_num):
@@ -25,7 +31,7 @@ def build_page_url(base_url, page_num):
     new_query = urllib.parse.urlencode(query, doseq=True)
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
 
-def extract_prices_from_html(html_text):
+def extract_prices_from_html(html_text, site_name=""):
     soup = BeautifulSoup(html_text, "html.parser")
     prices = []
 
@@ -37,8 +43,15 @@ def extract_prices_from_html(html_text):
                 prices.append(val)
 
     if not prices:
-        for val_str in re.findall(r'"price":(\d+)', html_text):
+        for val_str in re.findall(r'"price"\s*:\s*(\d+)', html_text):
             val = int(val_str)
+            if 500 <= val <= 300000:
+                prices.append(val)
+
+    if not prices and site_name == "mercari":
+        # メルカリのHTML/JSON内に埋め込まれやすい価格パターンも念のため確認
+        for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', html_text):
+            val = int(m.replace(",", ""))
             if 500 <= val <= 300000:
                 prices.append(val)
 
@@ -62,7 +75,7 @@ def get_sold_median_price(site_name, url):
         if res.status_code != 200:
             print(f"   -> {site_name}(sold) status={res.status_code}, hits=0, trimmed_med=0")
             return 0
-        prices = extract_prices_from_html(res.text)
+        prices = extract_prices_from_html(res.text, site_name=site_name)
         med = calc_trimmed_median(prices)
         print(f"   -> {site_name}(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
         return med
@@ -72,21 +85,41 @@ def get_sold_median_price(site_name, url):
 
 def clean_search_keyword(title):
     kw = title
-    kw = re.sub(r'^(?:SALE|NEW)\s+', '', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'^(?:レディース|メンズ|キッズ|ユニセックス)\s+', '', kw)
-    kw = re.sub(r'\s*サイズ[:：]\s*\S+', '', kw)
-    kw = re.sub(r'\s+(?:XXS|XS|S|M|L|XL|XXL|SM|ML)\b', '', kw)
-    kw = re.sub(r'[¥￥]\s*$', '', kw).strip()
+    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
+    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
+    kw = re.sub(r'[¥￥]', ' ', kw)
+    kw = re.sub(r'\s+', ' ', kw).strip()
     return kw[:35]
+
+def shorten_keyword(kw):
+    # 長いタイトルでヒットしないとき用に先頭2〜3語に絞る
+    parts = kw.split()
+    if len(parts) >= 2:
+        return " ".join(parts[:2])
+    return kw
 
 def get_mercari_sold_price(keyword):
     q = clean_search_keyword(keyword)
+    if not q:
+        return 0
     encoded = urllib.parse.quote(q)
     url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
-    return get_sold_median_price("mercari", url)
+    med = get_sold_median_price("mercari", url)
+    if med == 0:
+        short_q = shorten_keyword(q)
+        if short_q and short_q != q:
+            time.sleep(SLEEP_SEC)
+            short_encoded = urllib.parse.quote(short_q)
+            short_url = f"https://jp.mercari.com/search?keyword={short_encoded}&status=sold_out"
+            med = get_sold_median_price("mercari(short)", short_url)
+    return med
 
 def get_yahoo_fleamarket_sold_price(keyword):
     q = clean_search_keyword(keyword)
+    if not q:
+        return 0
     encoded = urllib.parse.quote(q)
     url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
     return get_sold_median_price("yahoo_fleamarket", url)
@@ -170,9 +203,9 @@ def main():
             checked_count += 1
 
             mercari_sold = get_mercari_sold_price(title)
-            time.sleep(0.7)
+            time.sleep(SLEEP_SEC)
             yahoo_sold = get_yahoo_fleamarket_sold_price(title)
-            time.sleep(0.7)
+            time.sleep(SLEEP_SEC)
 
             valid_prices = []
             if mercari_sold > 0:
@@ -203,7 +236,7 @@ def main():
         if new_items_in_page == 0:
             break
 
-        time.sleep(0.7)
+        time.sleep(SLEEP_SEC)
 
     print(
         f"集計完了: 相場調査={checked_count}件 / 10,000円超除外={over_budget_count}件 / "
