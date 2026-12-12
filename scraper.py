@@ -11,12 +11,13 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
 NOTIFIED_CACHE_FILE = "notified_urls.json"
 
-MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
-MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 60      # 1回の実行で相場調査する最大件数
-MAX_PAGES = 25              # 最大何ページ目まで巡回するか
-SLEEP_SEC = 0.45            # リクエスト間の待機秒数
-MAX_NOTIFY_ITEMS = 10       # 1回の実行でDiscordに載せる最大候補数
+MAX_BUY_PRICE = 10000          # トレファク仕入値 10,000円以下のみ調査
+MIN_PRICE_DIFF = 2000          # フリマ相場がトレファクより2,000円以上高い場合に通知
+MAX_ITEMS_PER_RUN = 60         # 1回の実行で相場調査する最大件数
+MAX_PAGES = 25                 # 最大何ページ目まで巡回するか
+SLEEP_SEC = 0.45               # リクエスト間の待機秒数
+MAX_NOTIFY_ITEMS = 10          # 1回の実行でDiscordに載せる最大候補数
+REQUIRE_MODEL_MATCH = False    # Trueにすると「モデル語一致0件」の候補を通知しない
 
 HEADERS = {
     "User-Agent": (
@@ -200,7 +201,6 @@ def fetch_trefac_detail_info(item_element, item_page_url):
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
 
-            # ヘッダー・フッター・ナビなどのUI要素を除去してから本文を読む
             for tag in soup.select("header, footer, nav, script, style, noscript"):
                 tag.decompose()
 
@@ -324,8 +324,9 @@ def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detai
 
 
 def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, detail_hint=""):
+    """一番モデルが近いYahoo!フリマ候補を返し、(表示文字列, モデル一致したか, 別カテゴリか) を返す"""
     if not yahoo_items or target_median <= 0:
-        return ""
+        return "", False, False
 
     base_tokens, model_tokens = extract_model_tokens(source_title, detail_hint)
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
@@ -360,22 +361,20 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
             cat_penalty > 0,
         ))
 
-    _, _, best_price, best_url, best_model, best_base, best_cat, is_diff_cat = min(
+    _, _, best_price, best_url, best_model, _, best_cat, is_diff_cat = min(
         scored, key=lambda x: (x[0], x[1])
     )
 
-    notes = []
-    if best_model:
-        notes.append(f"モデル一致:{','.join(best_model[:4])}")
-    elif best_base:
-        notes.append(f"モデル語一致なし（{','.join(best_base[:2])}のみ・別モデル注意）")
+    has_model_match = len(best_model) > 0
+    if has_model_match:
+        match_tag = f"✅モデル一致({','.join(best_model[:3])})"
+    elif is_diff_cat:
+        match_tag = f"⚠️別カテゴリ注意({source_cat} vs {best_cat})"
     else:
-        notes.append("モデル語一致なし・別モデル注意")
+        match_tag = "⚠️別モデル注意(モデル語一致なし)"
 
-    if is_diff_cat:
-        notes.append(f"別カテゴリ({source_cat} vs {best_cat})")
-
-    return f"{best_url} （{best_price:,}円 / {' / '.join(notes)}）"
+    formatted = f"{best_url} （{best_price:,}円 / {match_tag}）"
+    return formatted, has_model_match, is_diff_cat
 
 
 def extract_mercari_prices_from_page(page):
@@ -430,21 +429,23 @@ def get_yahoo_fleamarket_data(base_title, detail_hint=""):
 
         if status != 200:
             print(f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, hits=0, trimmed_med=0")
-            return 0, "", [], used_kw
+            return 0, "", False, False, [], used_kw
 
         med, basis_label = calc_model_priority_median(
             yahoo_items, fallback_prices, base_title, detail_hint
         )
-        best_info = find_best_matching_yahoo_item(yahoo_items, med, base_title, detail_hint)
+        best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
+            yahoo_items, med, base_title, detail_hint
+        )
         total_hits = len(yahoo_items) if yahoo_items else len(fallback_prices)
         print(
             f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, "
             f"hits={total_hits}, trimmed_med={med} [{basis_label}]"
         )
-        return med, best_info, yahoo_items, used_kw
+        return med, best_info, has_model_match, is_diff_cat, yahoo_items, used_kw
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
-        return 0, "", [], base_kw
+        return 0, "", False, False, [], base_kw
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
@@ -480,6 +481,48 @@ def extract_title(text, price_str):
     return before_price[:40]
 
 
+def format_discord_card(
+    title,
+    used_kw,
+    buy_price,
+    ref_source,
+    trefac_cheaper_by,
+    yahoo_sold,
+    mercari_sold,
+    full_url,
+    yahoo_best_info,
+    yahoo_search_url,
+    mercari_url,
+    image_url,
+    has_model_match,
+    is_diff_cat,
+):
+    """スマホでもパッと見やすい1件分の通知カードを作る"""
+    if has_model_match and not is_diff_cat:
+        badge = "🟢 モデル一致あり"
+    elif is_diff_cat:
+        badge = "🔴 別カテゴリ注意"
+    else:
+        badge = "🟡 別モデル注意（要目視）"
+
+    lines = [
+        f"**{title}**  {badge}",
+        f"💰 トレファク **{buy_price:,}円** → 相場より **+{trefac_cheaper_by:,}円**（基準: {ref_source}）",
+        f"📊 相場目安: Yahoo **{yahoo_sold:,}円** / メルカリ **{mercari_sold:,}円**（語: `{used_kw}`）",
+        f"🔗 トレファク: {full_url}",
+    ]
+    if yahoo_best_info:
+        lines.append(f"🛒 Yahoo候補: {yahoo_best_info}")
+    if yahoo_search_url:
+        lines.append(f"🔍 Yahoo一覧: {yahoo_search_url}")
+    if mercari_url:
+        lines.append(f"🔍 メルカリ売切: {mercari_url}")
+    if image_url:
+        lines.append(f"🖼 画像: {image_url}")
+
+    return "\n".join(lines)
+
+
 def send_discord_hits(hits):
     if not hits:
         print("Discord通知: 新規対象候補0件のため送信スキップ")
@@ -488,20 +531,20 @@ def send_discord_hits(hits):
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    header = "🚨 **【トレファクが2,000円以上安い候補】**\n\n"
+    header = "🚨 **トレファク仕入候補（相場より2,000円以上安い）**\n\n"
     chunks = []
     current = header
 
     for item_text in hits[:MAX_NOTIFY_ITEMS]:
-        block = item_text + "\n\n---\n\n"
+        block = item_text + "\n\n" + ("─" * 20) + "\n\n"
         if len(current) + len(block) > 1900:
-            chunks.append(current.rstrip("-\n "))
+            chunks.append(current.rstrip("─\n "))
             current = header + block
         else:
             current += block
 
     if current.strip() and current.strip() != header.strip():
-        chunks.append(current.rstrip("-\n "))
+        chunks.append(current.rstrip("─\n "))
 
     for idx, msg in enumerate(chunks, start=1):
         try:
@@ -525,11 +568,13 @@ def main():
     already_notified_count = 0
     over_budget_count = 0
     skipped_parse_count = 0
+    filtered_model_count = 0
 
     print(f"対象URL: {BASE_TARGET_URL}")
     print(
         f"最大調査数: {MAX_ITEMS_PER_RUN}件 / 最大巡回ページ: {MAX_PAGES}ページ / "
-        f"上限仕入: {MAX_BUY_PRICE:,}円 / 差額条件: {MIN_PRICE_DIFF:,}円以上"
+        f"上限仕入: {MAX_BUY_PRICE:,}円 / 差額条件: {MIN_PRICE_DIFF:,}円以上 / "
+        f"モデル一致必須: {REQUIRE_MODEL_MATCH}"
     )
 
     with sync_playwright() as p:
@@ -620,9 +665,14 @@ def main():
                         mercari_sold = get_mercari_sold_price_playwright(mercari_page, base_kw)
 
                     time.sleep(SLEEP_SEC)
-                    yahoo_sold, yahoo_best_info, yahoo_items, used_yahoo_kw = get_yahoo_fleamarket_data(
-                        title, detail_hint
-                    )
+                    (
+                        yahoo_sold,
+                        yahoo_best_info,
+                        has_model_match,
+                        is_diff_cat,
+                        yahoo_items,
+                        used_yahoo_kw,
+                    ) = get_yahoo_fleamarket_data(title, detail_hint)
                     time.sleep(SLEEP_SEC)
 
                     yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
@@ -648,25 +698,32 @@ def main():
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
                         if detail_hint and yahoo_items:
-                            yahoo_best_info = find_best_matching_yahoo_item(
+                            yahoo_best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
                                 yahoo_items, yahoo_sold, title, detail_hint
                             )
 
-                        link_lines = [
-                            f"・トレファク: {full_url}",
-                            f"・Yahoo!フリマ候補: {yahoo_best_info}" if yahoo_best_info else "",
-                            f"・Yahoo!フリマ検索: {yahoo_search_url}" if yahoo_search_url else "",
-                            f"・メルカリ(売切)検索: {mercari_url}" if mercari_url else "",
-                            f"・商品画像: {image_url}" if image_url else "",
-                        ]
-                        link_text = "\n".join([line for line in link_lines if line])
+                        if REQUIRE_MODEL_MATCH and (not has_model_match or is_diff_cat):
+                            filtered_model_count += 1
+                            print(f"   -> モデル一致条件を満たさないため通知スキップ: {title}")
+                            continue
 
-                        hits.append(
-                            f"**{title}**（検索語: `{used_yahoo_kw}`）\n"
-                            f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
-                            f"Yahoo!フリマ相場: {yahoo_sold:,}円 / メルカリ売切相場: {mercari_sold:,}円\n"
-                            f"{link_text}"
+                        card = format_discord_card(
+                            title=title,
+                            used_kw=used_yahoo_kw,
+                            buy_price=buy_price,
+                            ref_source=ref_source,
+                            trefac_cheaper_by=trefac_cheaper_by,
+                            yahoo_sold=yahoo_sold,
+                            mercari_sold=mercari_sold,
+                            full_url=full_url,
+                            yahoo_best_info=yahoo_best_info,
+                            yahoo_search_url=yahoo_search_url,
+                            mercari_url=mercari_url,
+                            image_url=image_url,
+                            has_model_match=has_model_match,
+                            is_diff_cat=is_diff_cat,
                         )
+                        hits.append(card)
                         newly_notified_urls.add(full_url)
 
                 if new_items_in_page == 0:
@@ -679,7 +736,7 @@ def main():
     print(
         f"集計完了: 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 抽出対象外={skipped_parse_count}件 / "
-        f"新規通知候補={len(hits)}件"
+        f"モデル不一致除外={filtered_model_count}件 / 新規通知候補={len(hits)}件"
     )
 
     if hits:
