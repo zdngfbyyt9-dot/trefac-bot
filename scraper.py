@@ -34,6 +34,22 @@ def build_page_url(base_url, page_num):
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
 
 
+def build_mercari_search_url(keyword):
+    q = clean_search_keyword(keyword)
+    if not q:
+        return ""
+    encoded = urllib.parse.quote(q)
+    return f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
+
+
+def build_yahoo_fleamarket_search_url(keyword):
+    q = clean_search_keyword(keyword)
+    if not q:
+        return ""
+    encoded = urllib.parse.quote(q)
+    return f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
+
+
 def extract_prices_from_html(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     prices = []
@@ -56,7 +72,13 @@ def extract_prices_from_html(html_text):
 
 def extract_mercari_prices_from_page(page):
     prices = []
-    # 商品カード／リンク単位のテキストから価格を拾う（ページ全体の共通UI数字を避ける）
+    # 遅延読み込みを促すため少しスクロールしてからカード内テキストを抽出
+    try:
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.4)")
+        page.wait_for_timeout(1200)
+    except Exception:
+        pass
+
     texts = page.evaluate("""() => {
         const cards = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
         return cards.slice(0, 60).map(el => el.innerText || '');
@@ -96,12 +118,10 @@ def clean_search_keyword(title):
 
 
 def get_yahoo_fleamarket_sold_price(keyword):
-    q = clean_search_keyword(keyword)
-    if not q:
+    url = build_yahoo_fleamarket_search_url(keyword)
+    if not url:
         print("   -> yahoo_fleamarket(sold) status=skip, hits=0, trimmed_med=0")
         return 0
-    encoded = urllib.parse.quote(q)
-    url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         if res.status_code != 200:
@@ -117,16 +137,14 @@ def get_yahoo_fleamarket_sold_price(keyword):
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
-    q = clean_search_keyword(keyword)
-    if not q or mercari_page is None:
+    url = build_mercari_search_url(keyword)
+    if not url or mercari_page is None:
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
-    encoded = urllib.parse.quote(q)
-    url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
     try:
         resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=20000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(2500)
+        mercari_page.wait_for_timeout(3000)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -226,6 +244,9 @@ def main():
 
                     checked_count += 1
 
+                    mercari_url = build_mercari_search_url(title)
+                    yahoo_url = build_yahoo_fleamarket_search_url(title)
+
                     mercari_sold = get_mercari_sold_price_playwright(mercari_page, title)
                     time.sleep(SLEEP_SEC)
                     yahoo_sold = get_yahoo_fleamarket_sold_price(title)
@@ -250,11 +271,17 @@ def main():
                     )
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
+                        links_lines = [f"・トレファク: {full_url}"]
+                        if mercari_url:
+                            links_lines.append(f"・メルカリ(売切): {mercari_url}")
+                        if yahoo_url:
+                            links_lines.append(f"・Yahoo!フリマ: {yahoo_url}")
+
                         hits.append(
                             f"**{title}**\n"
                             f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
-                            f"{ref_source}売切相場: {ref_price:,}円\n"
-                            f"{full_url}"
+                            f"メルカリ売切相場: {mercari_sold:,}円 / Yahoo!フリマ相場: {yahoo_sold:,}円\n"
+                            + "\n".join(links_lines)
                         )
 
                 if new_items_in_page == 0:
