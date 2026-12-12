@@ -51,6 +51,19 @@ def clean_search_keyword(title):
     return kw[:35]
 
 
+def extract_match_tokens(title):
+    """サイズ・性別・SALEなどのノイズを除いた、商品自体を特定するための語群"""
+    cleaned = clean_search_keyword(title)
+    raw_tokens = re.findall(r'[A-Za-z0-9\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned)
+    ignore_tokens = {"sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ", "ユニセックス"}
+    tokens = []
+    for t in raw_tokens:
+        low = t.lower()
+        if low not in ignore_tokens and low not in tokens:
+            tokens.append(low)
+    return tokens
+
+
 def build_mercari_search_url(keyword):
     q = clean_search_keyword(keyword)
     if not q:
@@ -67,45 +80,117 @@ def build_yahoo_fleamarket_search_url(keyword):
     return f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
 
 
-def extract_prices_from_html(html_text):
-    soup = BeautifulSoup(html_text, "html.parser")
-    prices = []
+def extract_trefac_image_url(item_element, item_page_url):
+    img = item_element.select_one("img")
+    if not img and item_element.parent:
+        img = item_element.parent.select_one("img")
 
+    if img:
+        src = img.get("data-src") or img.get("src") or ""
+        if src and not src.startswith("data:"):
+            return src if src.startswith("http") else f"https://www.trefac.jp{src}"
+
+    try:
+        res = requests.get(item_page_url, headers=HEADERS, timeout=10)
+        if res.status_code == 200:
+            soup = BeautifulSoup(res.text, "html.parser")
+            og = soup.select_one('meta[property="og:image"]')
+            if og and og.get("content"):
+                return og["content"]
+            detail_img = soup.select_one("img[src*='/store/'], img[src*='trefac']")
+            if detail_img:
+                src = detail_img.get("src") or ""
+                if src:
+                    return src if src.startswith("http") else f"https://www.trefac.jp{src}"
+    except Exception:
+        pass
+
+    return ""
+
+
+def extract_yahoo_items_from_html(html_text):
+    """Yahoo!フリマ検索結果から (価格, 商品URL, テキスト) のリストを抽出する"""
+    soup = BeautifulSoup(html_text, "html.parser")
+    items = []
+    seen_urls = set()
+
+    for a in soup.select("a[href]"):
+        href = a.get("href", "")
+        if "/item/" not in href and "/page/item/" not in href:
+            continue
+
+        full_url = href if href.startswith("http") else f"https://paypayfleamarket.yahoo.co.jp{href}"
+        if full_url in seen_urls:
+            continue
+
+        own_text = " ".join(a.get_text().split())
+        parent_text = " ".join(a.parent.get_text().split()) if a.parent else ""
+        text = parent_text if re.search(r'[\d,]+\s*円', parent_text) else own_text
+
+        m = re.search(r'([\d,]+)\s*円', text)
+        if not m:
+            continue
+
+        val = int(m.group(1).replace(",", ""))
+        if 500 <= val <= 300000:
+            seen_urls.add(full_url)
+            items.append((val, full_url, text.lower()))
+
+    fallback_prices = []
     for el in soup.select(".Price__value"):
         m = re.search(r'([\d,]+)\s*円', el.get_text())
         if m:
             val = int(m.group(1).replace(",", ""))
             if 500 <= val <= 300000:
-                prices.append(val)
+                fallback_prices.append(val)
 
-    if not prices:
+    if not fallback_prices:
         for val_str in re.findall(r'"price"\s*:\s*(\d+)', html_text):
             val = int(val_str)
             if 500 <= val <= 300000:
-                prices.append(val)
+                fallback_prices.append(val)
 
-    return prices
+    return items, fallback_prices
+
+
+def find_best_matching_yahoo_item(yahoo_items, target_median, source_title):
+    """タイトル語の一致数を最優先し、同じ一致数なら中央値に近い商品を1件選ぶ"""
+    if not yahoo_items or target_median <= 0:
+        return ""
+
+    tokens = extract_match_tokens(source_title)
+
+    scored = []
+    for price, url, text_lower in yahoo_items:
+        matched = [t for t in tokens if t in text_lower]
+        hit_count = len(matched)
+        price_diff = abs(price - target_median)
+        scored.append((hit_count, price_diff, price, url, matched))
+
+    # 一致語が1つ以上あるものを優先
+    matched_only = [s for s in scored if s[0] > 0]
+    pool = matched_only if matched_only else scored
+
+    best_hit_count, _, best_price, best_url, best_matched = min(
+        pool, key=lambda x: (-x[0], x[1])
+    )
+    if best_hit_count > 0:
+        label = f"一致:{','.join(best_matched[:4])}"
+    else:
+        label = "語句一致なし・価格近接"
+    return f"{best_url} （{best_price:,}円 / {label}）"
 
 
 def extract_mercari_prices_from_page(page):
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=6000)
-    except Exception:
-        pass
-
-    try:
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.5)")
-        page.wait_for_timeout(1200)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=5000)
     except Exception:
         pass
 
     blocks = page.evaluate("""() => {
         const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
-        if (els.length > 0) {
-            return els.slice(0, 80).map(el => el.innerText || '');
-        }
-        return [];
+        return els.slice(0, 80).map(el => el.innerText || '');
     }""")
 
     for block in blocks:
@@ -114,16 +199,6 @@ def extract_mercari_prices_from_page(page):
             if 800 <= val <= 250000:
                 prices.append(val)
 
-    # 商品カードが0件でも描画済み本文に売切れ一覧が出ている場合のみ補助抽出
-    if not prices:
-        body_text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
-        if "売り切れ" in body_text or "SOLD" in body_text.upper():
-            for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', body_text):
-                val = int(m.replace(",", ""))
-                if 800 <= val <= 250000:
-                    prices.append(val)
-
-    # 共通UIの固定値（例: 3000円が3件だけ出る等）を弾く簡易ガード
     if len(prices) <= 3 and len(set(prices)) == 1:
         return []
 
@@ -143,23 +218,25 @@ def calc_trimmed_median(prices):
     return prices[len(prices) // 2]
 
 
-def get_yahoo_fleamarket_sold_price(keyword):
+def get_yahoo_fleamarket_data(keyword, source_title):
     url = build_yahoo_fleamarket_search_url(keyword)
     if not url:
         print("   -> yahoo_fleamarket(sold) status=skip, hits=0, trimmed_med=0")
-        return 0
+        return 0, ""
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits=0, trimmed_med=0")
-            return 0
-        prices = extract_prices_from_html(res.text)
+            return 0, ""
+        yahoo_items, fallback_prices = extract_yahoo_items_from_html(res.text)
+        prices = [p for p, _, _ in yahoo_items] if yahoo_items else fallback_prices
         med = calc_trimmed_median(prices)
+        best_info = find_best_matching_yahoo_item(yahoo_items, med, source_title)
         print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
-        return med
+        return med, best_info
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
-        return 0
+        return 0, ""
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
@@ -168,9 +245,9 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=18000)
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=15000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(1500)
+        mercari_page.wait_for_timeout(1200)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -277,12 +354,13 @@ def main():
 
                     checked_count += 1
 
+                    used_kw = clean_search_keyword(title)
                     mercari_url = build_mercari_search_url(title)
-                    yahoo_url = build_yahoo_fleamarket_search_url(title)
+                    yahoo_search_url = build_yahoo_fleamarket_search_url(title)
 
                     mercari_sold = get_mercari_sold_price_playwright(mercari_page, title)
                     time.sleep(SLEEP_SEC)
-                    yahoo_sold = get_yahoo_fleamarket_sold_price(title)
+                    yahoo_sold, yahoo_best_info = get_yahoo_fleamarket_data(title, title)
                     time.sleep(SLEEP_SEC)
 
                     valid_prices = []
@@ -298,21 +376,24 @@ def main():
                         ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
 
                     print(
-                        f"[{checked_count}] {title} | トレファク:{buy_price}円 | "
+                        f"[{checked_count}] {title} (kw='{used_kw}') | トレファク:{buy_price}円 | "
                         f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
                         f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
                     )
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
+                        image_url = extract_trefac_image_url(item, full_url)
                         link_lines = [
                             f"・トレファク: {full_url}",
-                            f"・Yahoo!フリマ: {yahoo_url}" if yahoo_url else "",
-                            f"・メルカリ(売切): {mercari_url}" if mercari_url else "",
+                            f"・Yahoo!フリマ候補: {yahoo_best_info}" if yahoo_best_info else "",
+                            f"・Yahoo!フリマ検索: {yahoo_search_url}" if yahoo_search_url else "",
+                            f"・メルカリ(売切)検索: {mercari_url}" if mercari_url else "",
+                            f"・商品画像: {image_url}" if image_url else "",
                         ]
                         link_text = "\n".join([line for line in link_lines if line])
 
                         hits.append(
-                            f"**{title}**\n"
+                            f"**{title}**（検索語: `{used_kw}`）\n"
                             f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
                             f"Yahoo!フリマ相場: {yahoo_sold:,}円 / メルカリ売切相場: {mercari_sold:,}円\n"
                             f"{link_text}"
