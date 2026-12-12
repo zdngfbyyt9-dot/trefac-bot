@@ -714,11 +714,14 @@ def main():
                 if not items:
                     if page != 1:
                         newly_checked_pages.add(page)
+                    if time.monotonic() - start_time < MIN_RUNTIME_SEC:
+                        time.sleep(0.5)
                     continue
 
                 if page != 1:
                     newly_checked_pages.add(page)
 
+                page_checked_before = checked_count
                 for item in items:
                     elapsed = time.monotonic() - start_time
                     if should_stop_loop(elapsed, checked_count, found_5000_plus):
@@ -730,6 +733,11 @@ def main():
                         continue
 
                     seen_urls.add(full_url)
+
+                    # 店舗一覧・絞り込み系リンクを除外
+                    if "step=" in full_url or "shop=" in full_url or "/search" in full_url:
+                        skipped_parse_count += 1
+                        continue
 
                     if full_url in notified_urls:
                         already_notified_count += 1
@@ -866,7 +874,11 @@ def main():
                             hits.append(card)
                             newly_notified_urls.add(full_url)
 
-                time.sleep(SLEEP_SEC)
+                # 10分未満でそのページから相場調査が1件も増えなかった場合、高速スキップを防ぐため少し待機
+                if checked_count == page_checked_before and (time.monotonic() - start_time) < MIN_RUNTIME_SEC:
+                    time.sleep(1.0)
+                else:
+                    time.sleep(SLEEP_SEC)
         finally:
             browser.close()
 
