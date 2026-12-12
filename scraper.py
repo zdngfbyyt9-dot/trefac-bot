@@ -29,6 +29,15 @@ def get_mercari_median_price(keyword):
     except Exception:
         return 0
 
+def extract_title(text, price_str):
+    before_price = text.split(price_str)[0].strip()
+    before_price = re.sub(r'^NEW\s*', '', before_price).strip()
+    # 「サイズ：〇〇 ブランド名」のような形ならブランド以降を優先
+    m = re.search(r'サイズ[:：]\s*\S+\s+(.+)$', before_price)
+    if m and m.group(1).strip():
+        return m.group(1).strip()[:40]
+    return before_price[:40]
+
 def main():
     res = requests.get(TARGET_URL, headers=HEADERS, timeout=15)
     soup = BeautifulSoup(res.text, "html.parser")
@@ -48,18 +57,17 @@ def main():
         if not href or full_url in seen_urls:
             continue
 
-        # aタグ自身と、親要素のテキストを両方チェック
         own_text = " ".join(item.get_text().split())
         parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
-        combined_text = parent_text if "円" in parent_text else own_text
+        combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
 
-        price_match = re.search(r'([\d,]+)円', combined_text)
+        price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
         if not price_match:
-            print(f"[SKIP 価格なし] {full_url} | text={own_text[:30]}")
+            print(f"[SKIP 価格なし] {full_url} | text={own_text[:40]}")
             continue
 
         buy_price = int(price_match.group(1).replace(",", ""))
-        title = (own_text or combined_text.split(price_match.group(0))[0]).strip()[:40]
+        title = extract_title(combined_text, price_match.group(0))
 
         if not title or buy_price < 500:
             print(f"[SKIP 条件外] {full_url} | price={buy_price} | title={title}")
