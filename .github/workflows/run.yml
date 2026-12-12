@@ -2,7 +2,7 @@ name: Trefac Arbitrage Scraper
 
 on:
   schedule:
-    # UTC 01:00 = 日本時間 10:00（必要に応じて増やしたり時刻を変えたりできるよ）
+    # UTC 01:00 = 日本時間 10:00
     - cron: "0 1 * * *"
   workflow_dispatch:
 
@@ -30,14 +30,15 @@ jobs:
 
       - name: Install Playwright Chromium
         run: |
-          python -m playwright install --with-deps chromium
+          python -m playwright install chromium --with-deps
 
-      - name: Restore cache (notified URLs & checked pages)
+      - name: Restore cache (history & pages)
         id: cache-state
         uses: actions/cache@v4
         with:
           path: |
             notified_urls.json
+            checked_urls.json
             checked_pages.json
           key: trefac-state-${{ github.run_id }}
           restore-keys: |
@@ -49,11 +50,12 @@ jobs:
         run: |
           python scraper.py
 
-      - name: Save cache (notified URLs & checked pages)
+      - name: Save cache (history & pages)
         if: always()
         uses: actions/cache/save@v4
         with:
           path: |
             notified_urls.json
+            checked_urls.json
             checked_pages.json
           key: trefac-state-${{ github.run_id }}
