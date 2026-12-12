@@ -534,7 +534,6 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
 
 
 def extract_price_and_title(item, full_url):
-    """リンク要素・親・祖父母・画像altなどから価格と商品名をできるだけ広く拾う"""
     candidates = []
     own_text = " ".join(item.get_text(" ").split())
     if own_text:
@@ -586,6 +585,25 @@ def extract_price_and_title(item, full_url):
     return None, ""
 
 
+def compute_best_price_diff(buy_price, mercari_sold, yahoo_sold, yahoo_upper75):
+    """メルカリ売切・Yahoo売切・Yahoo上位75%のうち、最も利益差額が大きくなる基準を選ぶ"""
+    options = []
+    if mercari_sold > 0:
+        options.append(("メルカリ(売切)", mercari_sold, mercari_sold - buy_price))
+    if yahoo_sold > 0:
+        options.append(("Yahoo!フリマ(売切)", yahoo_sold, yahoo_sold - buy_price))
+    if yahoo_upper75 > 0:
+        options.append(("Yahoo!フリマ(上位75%)", yahoo_upper75, yahoo_upper75 - buy_price))
+
+    if not options:
+        return "なし", 0, None
+
+    # 2,000円以上の基準があればそれを優先し、なければ最大差額の基準を返す
+    high_options = [opt for opt in options if opt[2] >= MIN_PRICE_DIFF]
+    chosen = max(high_options, key=lambda x: x[2]) if high_options else max(options, key=lambda x: x[2])
+    return chosen[0], chosen[1], chosen[2]
+
+
 def format_discord_card(
     title,
     used_kw,
@@ -611,18 +629,18 @@ def format_discord_card(
         badge = "🟡 モデル語一致なし（要目視）"
 
     if trefac_cheaper_by >= TARGET_PROFIT_DIFF:
-        tag = "🔥 **5,000円以上差額！**"
+        tag = "🔥 5,000円以上差額！"
     elif trefac_cheaper_by >= MIN_PRICE_DIFF:
-        tag = "✨ **2,000円以上利益候補！**"
+        tag = "✨ 2,000円以上利益候補！"
     elif is_fallback_best:
-        tag = "📌 **今回最大差額の救済候補**"
+        tag = "📌 今回最大差額の救済候補"
     else:
         tag = ""
 
     lines = [
-        f"**{title}**  {badge} {tag}".strip(),
-        f"💰 トレファク **{buy_price:,}円** → 相場より **+{trefac_cheaper_by:,}円**（基準: {ref_source}）",
-        f"📊 相場目安: Yahoo **{yahoo_sold:,}円** / メルカリ **{mercari_sold:,}円**（語: `{used_kw}`）",
+        f"{title}  {badge} {tag}".strip(),
+        f"💰 トレファク {buy_price:,}円 → 相場より +{trefac_cheaper_by:,}円（基準: {ref_source}）",
+        f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
     ]
     if yahoo_best_info:
@@ -645,27 +663,16 @@ def send_discord_hits(hits):
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    header = "🚨 **トレファク仕入候補（最低10分調査・2,000円以上狙い）**\n\n"
-    chunks = []
-    current = header
-
-    for item_text in hits[:MAX_NOTIFY_ITEMS]:
-        block = item_text + "\n\n" + ("─" * 20) + "\n\n"
-        if len(current) + len(block) > 1900:
-            chunks.append(current.rstrip("─\n "))
-            current = header + block
-        else:
-            current += block
-
-    if current.strip() and current.strip() != header.strip():
-        chunks.append(current.rstrip("─\n "))
-
-    for idx, msg in enumerate(chunks, start=1):
+    for idx, item_text in enumerate(hits[:MAX_NOTIFY_ITEMS], start=1):
+        msg = f"🚨 トレファク仕入候補 ({idx})\n{item_text}".strip()[:1800]
+        if not msg:
+            continue
         try:
             res = requests.post(WEBHOOK_URL, json={"content": msg}, timeout=15)
-            print(f"Discord通知 [{idx}/{len(chunks)}] status={res.status_code}")
+            print(f"Discord通知 [{idx}] status={res.status_code}")
             if res.status_code >= 400:
                 print(f"Discord通知エラー本文: {res.text[:300]}")
+            time.sleep(0.5)
         except Exception as e:
             print(f"Discord通知送信例外: {e}")
 
@@ -697,9 +704,9 @@ def main():
         f"利益目標: {MIN_PRICE_DIFF:,}円以上（目標5,000円以上）"
     )
 
-    hits = []
-    best_overall_candidate = None
-    best_any_positive_candidate = None
+    # (差額, payload) のリストで集め、最後に差額が大きい順に並べる
+    profit_candidates = []
+    best_fallback_candidate = None
     found_2000_plus = False
     newly_notified_urls = set()
     newly_checked_pages = set()
@@ -827,25 +834,9 @@ def main():
                         yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
                         mercari_url = build_mercari_search_url(model_kw or base_kw)
 
-                        med_candidates = []
-                        if mercari_sold > 0:
-                            med_candidates.append(("メルカリ(売切)", mercari_sold))
-                        if yahoo_sold > 0:
-                            med_candidates.append(("Yahoo!フリマ(売切)", yahoo_sold))
-
-                        ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
-                        if med_candidates:
-                            ref_source, ref_price = max(med_candidates, key=lambda x: x[1])
-                            trefac_cheaper_by = ref_price - buy_price
-
-                        if (trefac_cheaper_by is None or trefac_cheaper_by < MIN_PRICE_DIFF) and yahoo_upper75 > 0:
-                            upper_diff = yahoo_upper75 - buy_price
-                            if upper_diff >= MIN_PRICE_DIFF and (
-                                trefac_cheaper_by is None or upper_diff > trefac_cheaper_by
-                            ):
-                                ref_source = "Yahoo!フリマ(上位75%)"
-                                ref_price = yahoo_upper75
-                                trefac_cheaper_by = upper_diff
+                        ref_source, ref_price, trefac_cheaper_by = compute_best_price_diff(
+                            buy_price, mercari_sold, yahoo_sold, yahoo_upper75
+                        )
 
                         print(
                             f"[{checked_count}] (p.{page}) {title} (kw='{used_yahoo_kw}') | トレファク:{buy_price}円 | "
@@ -884,19 +875,14 @@ def main():
                                 "is_diff_cat": is_diff_cat,
                             }
 
-                            if not is_already_notified:
-                                if best_overall_candidate is None or trefac_cheaper_by > best_overall_candidate[0]:
-                                    best_overall_candidate = (trefac_cheaper_by, card_payload)
-
-                                if trefac_cheaper_by >= MIN_PRICE_DIFF:
-                                    found_2000_plus = True
-                                    print(f"   -> ★ 2,000円以上差額の候補を発見！ (+{trefac_cheaper_by:,}円)")
-                                    card = format_discord_card(**card_payload)
-                                    hits.append(card)
+                            if trefac_cheaper_by >= MIN_PRICE_DIFF:
+                                found_2000_plus = True
+                                print(f"   -> ★ 2,000円以上差額の候補を発見！ (+{trefac_cheaper_by:,}円)")
+                                profit_candidates.append((trefac_cheaper_by, card_payload))
+                                if not is_already_notified:
                                     newly_notified_urls.add(full_url)
-
-                            if best_any_positive_candidate is None or trefac_cheaper_by > best_any_positive_candidate[0]:
-                                best_any_positive_candidate = (trefac_cheaper_by, card_payload)
+                            elif best_fallback_candidate is None or trefac_cheaper_by > best_fallback_candidate[0]:
+                                best_fallback_candidate = (trefac_cheaper_by, card_payload)
 
                     if checked_count == page_checked_before and (time.monotonic() - start_time) < MIN_RUNTIME_SEC:
                         time.sleep(1.0)
@@ -915,15 +901,15 @@ def main():
         finally:
             browser.close()
 
-    # 2,000円以上が0件でも、毎回Discordに通知できるよう最大差額の候補を1件救済通知する
-    if not hits and ALWAYS_NOTIFY_BEST_FALLBACK:
-        chosen = best_overall_candidate or best_any_positive_candidate
-        if chosen is not None:
-            best_diff, best_payload = chosen
-            fallback_card = format_discord_card(**best_payload, is_fallback_best=True)
-            hits.append(fallback_card)
-            newly_notified_urls.add(best_payload["full_url"])
-            print(f"   -> 2,000円以上は未達のため、今回最大差額（+{best_diff:,}円）の候補を1件通知します")
+    # 差額が大きい順に並べ替えて上位MAX_NOTIFY_ITEMS件をカード化
+    profit_candidates.sort(key=lambda x: x[0], reverse=True)
+    hits = [format_discord_card(**payload) for _, payload in profit_candidates[:MAX_NOTIFY_ITEMS]]
+
+    if not hits and ALWAYS_NOTIFY_BEST_FALLBACK and best_fallback_candidate is not None:
+        best_diff, best_payload = best_fallback_candidate
+        hits.append(format_discord_card(**best_payload, is_fallback_best=True))
+        newly_notified_urls.add(best_payload["full_url"])
+        print(f"   -> 2,000円以上は未達のため、今回最大差額（+{best_diff:,}円）の候補を1件通知します")
 
     if newly_checked_pages:
         checked_pages.update(newly_checked_pages)
