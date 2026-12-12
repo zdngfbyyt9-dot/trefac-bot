@@ -20,10 +20,10 @@ ALWAYS_NOTIFY_BEST_FALLBACK = True # 5,000円以上が0件でも、最大差額�
 INITIAL_MAX_ITEMS = 160            # 最低調査時間後の目標調査件数
 HARD_MAX_ITEMS = 600               # 1回の実行で調査する絶対上限件数
 TOTAL_PAGE_POOL = 150              # ランダム巡回するページ番号の上限（1〜150ページ）
-MAX_PAGES_PER_RUN = 80             # 1回の実行で巡回する最大ページ数
+MAX_PAGES_PER_RUN = 150            # 1回の実行で巡回する最大ページ数
 MIN_RUNTIME_SEC = 600              # 最低調査時間（10分＝600秒は必ず調べる）
 MAX_RUNTIME_SEC = 720              # 経過時間上限（12分＝720秒で安全に終了）
-SLEEP_SEC = 0.25                   # リクエスト間の待機秒数
+SLEEP_SEC = 0.35                   # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 10              # 1回の実行でDiscordに載せる最大候補数
 REQUIRE_MODEL_MATCH = False        # Trueにすると「モデル語一致0件」の候補を通知しない
 SKIP_DIFF_CATEGORY = True          # Trueにすると「別カテゴリ」の候補を通知しない
@@ -122,7 +122,6 @@ def save_checked_pages(page_set, filepath=CHECKED_PAGES_FILE):
 
 
 def plan_pages_to_visit(checked_pages):
-    """1ページ目（新着）を毎回先頭に置き、2ページ目以降は未調査ページからランダム選出する"""
     other_pages = list(range(2, TOTAL_PAGE_POOL + 1))
     unchecked = [p for p in other_pages if p not in checked_pages]
 
@@ -191,7 +190,6 @@ def tokenize_clean(text, exclude_category_words=False):
 
 
 def extract_model_tokens(source_title, detail_text=""):
-    """一般カテゴリ語を除外し、モデル名・型番・固有語らしいトークンを抽出する"""
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
     base_set = set(tokenize_clean(source_title, exclude_category_words=False))
     detail_model_candidates = tokenize_clean(detail_text, exclude_category_words=True)
@@ -739,7 +737,20 @@ def main():
 
                     own_text = " ".join(item.get_text().split())
                     parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
-                    combined_text = parent_text if re.search(r"[\d,]+\s*(?:円|税込)", parent_text) else own_text
+                    grand_text = (
+                        " ".join(item.parent.parent.get_text().split())
+                        if (item.parent and item.parent.parent)
+                        else ""
+                    )
+                    combined_text = own_text
+                    if not re.search(r"([\d,]+)\s*(?:円|税込)", combined_text) and re.search(
+                        r"([\d,]+)\s*(?:円|税込)", parent_text
+                    ):
+                        combined_text = parent_text
+                    elif not re.search(r"([\d,]+)\s*(?:円|税込)", combined_text) and re.search(
+                        r"([\d,]+)\s*(?:円|税込)", grand_text
+                    ):
+                        combined_text = grand_text
 
                     price_match = re.search(r"([\d,]+)\s*(?:円|税込)", combined_text)
                     if not price_match:
@@ -748,6 +759,10 @@ def main():
 
                     buy_price = int(price_match.group(1).replace(",", ""))
                     title = extract_title(combined_text, price_match.group(0))
+                    if not title and parent_text:
+                        title = extract_title(parent_text, price_match.group(0))
+                    if not title and grand_text:
+                        title = extract_title(grand_text, price_match.group(0))
 
                     if not title or buy_price < 500:
                         skipped_parse_count += 1
