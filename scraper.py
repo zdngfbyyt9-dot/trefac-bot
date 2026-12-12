@@ -80,6 +80,16 @@ UI_PHRASE_PATTERN = re.compile(
 )
 
 
+def normalize_item_url(url):
+    u = (url or "").strip()
+    if not u:
+        return ""
+    u = u.replace("https://www.trefac.jp/smartphone/store/", "https://www.trefac.jp/store/")
+    u = u.replace("http://www.trefac.jp/smartphone/store/", "https://www.trefac.jp/store/")
+    u = u.split("?")[0].rstrip("/")
+    return u
+
+
 def load_url_set(filepath, cap=6000):
     if not os.path.exists(filepath):
         return set()
@@ -87,7 +97,7 @@ def load_url_set(filepath, cap=6000):
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, list):
-                return set(str(u) for u in data[-cap:])
+                return {normalize_item_url(u) for u in data[-cap:] if normalize_item_url(u)}
     except Exception as e:
         print(f"履歴ファイルの読み込みエラー（{filepath}）: {e}")
     return set()
@@ -95,9 +105,9 @@ def load_url_set(filepath, cap=6000):
 
 def save_url_set(url_set, filepath, cap=6000):
     try:
-        trimmed = sorted(url_set)[-cap:]
+        cleaned = sorted({normalize_item_url(u) for u in url_set if normalize_item_url(u)})[-cap:]
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(trimmed, f, ensure_ascii=False, indent=2)
+            json.dump(cleaned, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"履歴ファイルの保存エラー（{filepath}）: {e}")
 
@@ -158,10 +168,12 @@ def clean_search_keyword(title):
     kw = UI_PHRASE_PATTERN.sub(" ", kw)
     kw = re.sub(r"\b(?:SALE|NEW)\b", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"(?:レディース|メンズ|キッズ|ユニセックス)", " ", kw)
-    kw = re.sub(r"サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+", " ", kw, flags=re.IGNORECASE)
+    kw = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
-    kw = re.sub(r"[¥￥]", " ", kw)
-    kw = re.sub(r"\s+", " ", kw).strip()
+    kw = re.sub(r"[¥￥:：]", " ", kw)
+    # 末尾や孤立した「.5」などの断片を除去
+    kw = re.sub(r"(?:^|\s)\.\d+(?=\s|$)", " ", kw)
+    kw = re.sub(r"\s+", " ", kw).strip(" .:-")
     return kw[:35]
 
 
@@ -217,7 +229,7 @@ def build_model_aware_keyword(base_title, detail_hint=""):
 
     base_low = base_kw.lower()
     for tok in model_tokens:
-        if tok.lower() not in base_low and not UI_PHRASE_PATTERN.search(tok):
+        if len(tok) >= 2 and tok.lower() not in base_low and not UI_PHRASE_PATTERN.search(tok):
             combined = f"{base_kw} {tok}".strip()
             return clean_search_keyword(combined)[:45]
 
@@ -561,14 +573,14 @@ def extract_price_and_title(item, full_url):
         before_price = txt.split(m.group(0))[0].strip()
         before_price = UI_PHRASE_PATTERN.sub(" ", before_price).strip()
         before_price = re.sub(r"^NEW\s*", "", before_price).strip()
-        before_price = re.sub(r"サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+", "", before_price, flags=re.IGNORECASE).strip()
+        before_price = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?\S*", "", before_price, flags=re.IGNORECASE).strip()
         before_price = re.sub(
             r"^(?!(?:L\.L\.|D\.A\.|A\.P\.C\.))(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+",
             "",
             before_price,
         ).strip()
-        before_price = re.sub(r"[¥￥]\s*$", "", before_price).strip()
-        before_price = re.sub(r"\s+", " ", before_price).strip()
+        before_price = re.sub(r"[¥￥:：]\s*$", "", before_price).strip()
+        before_price = re.sub(r"\s+", " ", before_price).strip(" .:-")
 
         title = before_price[:40]
         if not title and img_alt:
@@ -585,20 +597,21 @@ def extract_price_and_title(item, full_url):
 
 
 def compute_best_price_diff(buy_price, mercari_sold, yahoo_sold, yahoo_upper75):
-    options = []
+    """売切中央値（メルカリ・Yahoo）を優先して差額計算し、両方0のときだけ上位75%を見る"""
+    med_options = []
     if mercari_sold > 0:
-        options.append(("メルカリ(売切)", mercari_sold, mercari_sold - buy_price))
+        med_options.append(("メルカリ(売切)", mercari_sold, mercari_sold - buy_price))
     if yahoo_sold > 0:
-        options.append(("Yahoo!フリマ(売切)", yahoo_sold, yahoo_sold - buy_price))
+        med_options.append(("Yahoo!フリマ(売切)", yahoo_sold, yahoo_sold - buy_price))
+
+    if med_options:
+        best_med = max(med_options, key=lambda x: x[2])
+        return best_med[0], best_med[1], best_med[2]
+
     if yahoo_upper75 > 0:
-        options.append(("Yahoo!フリマ(上位75%)", yahoo_upper75, yahoo_upper75 - buy_price))
+        return "Yahoo!フリマ(上位75%)", yahoo_upper75, yahoo_upper75 - buy_price
 
-    if not options:
-        return "なし", 0, None
-
-    high_options = [opt for opt in options if opt[2] >= MIN_PRICE_DIFF]
-    chosen = max(high_options, key=lambda x: x[2]) if high_options else max(options, key=lambda x: x[2])
-    return chosen[0], chosen[1], chosen[2]
+    return "なし", 0, None
 
 
 def format_discord_card(
@@ -786,8 +799,9 @@ def main():
                             break
 
                         href = item.get("href", "")
-                        full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
-                        if not href or full_url in seen_urls:
+                        raw_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+                        full_url = normalize_item_url(raw_url)
+                        if not href or not full_url or full_url in seen_urls:
                             continue
 
                         seen_urls.add(full_url)
@@ -796,7 +810,6 @@ def main():
                             skipped_parse_count += 1
                             continue
 
-                        # 今まで調べたことがあるURL・通知済みURLは一切報告せずスキップ
                         if full_url in checked_urls or full_url in notified_urls:
                             already_known_count += 1
                             continue
