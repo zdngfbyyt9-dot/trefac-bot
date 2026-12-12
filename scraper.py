@@ -6,14 +6,11 @@ import requests
 from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
-
-# ブラウザで絞り込んだトレファクの検索結果URLに変更可能
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
-
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 150     # 1回の実行で相場調査する最大件数
-MAX_PAGES = 30              # 最大何ページ目まで巡回するか
+MAX_ITEMS_PER_RUN = 50      # 1回の実行で相場調査する最大件数（時間短縮のため調整可）
+MAX_PAGES = 15              # 最大何ページ目まで巡回するか
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
@@ -73,14 +70,25 @@ def get_sold_median_price(site_name, url):
         print(f"   -> {site_name}(sold) error: {e}")
         return 0
 
+def clean_search_keyword(title):
+    kw = title
+    kw = re.sub(r'^(?:SALE|NEW)\s+', '', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'^(?:レディース|メンズ|キッズ|ユニセックス)\s+', '', kw)
+    kw = re.sub(r'\s*サイズ[:：]\s*\S+', '', kw)
+    kw = re.sub(r'\s+(?:XXS|XS|S|M|L|XL|XXL|SM|ML)\b', '', kw)
+    kw = re.sub(r'[¥￥]\s*$', '', kw).strip()
+    return kw[:35]
+
 def get_mercari_sold_price(keyword):
-    encoded = urllib.parse.quote(keyword)
+    q = clean_search_keyword(keyword)
+    encoded = urllib.parse.quote(q)
     url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
     return get_sold_median_price("mercari", url)
 
 def get_yahoo_fleamarket_sold_price(keyword):
-    encoded = urllib.parse.quote(keyword)
-    url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}?status=sold_out"
+    q = clean_search_keyword(keyword)
+    encoded = urllib.parse.quote(q)
+    url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
     return get_sold_median_price("yahoo_fleamarket", url)
 
 def extract_title(text, price_str):
@@ -162,9 +170,9 @@ def main():
             checked_count += 1
 
             mercari_sold = get_mercari_sold_price(title)
-            time.sleep(0.8)
+            time.sleep(0.7)
             yahoo_sold = get_yahoo_fleamarket_sold_price(title)
-            time.sleep(0.8)
+            time.sleep(0.7)
 
             valid_prices = []
             if mercari_sold > 0:
@@ -195,7 +203,7 @@ def main():
         if new_items_in_page == 0:
             break
 
-        time.sleep(0.8)
+        time.sleep(0.7)
 
     print(
         f"集計完了: 相場調査={checked_count}件 / 10,000円超除外={over_budget_count}件 / "
