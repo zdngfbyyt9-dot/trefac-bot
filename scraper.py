@@ -21,6 +21,7 @@ MAX_PAGES_PER_RUN = 8          # 1回の実行で巡回する最大ページ数
 SLEEP_SEC = 0.45               # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 10          # 1回の実行でDiscordに載せる最大候補数
 REQUIRE_MODEL_MATCH = False    # Trueにすると「モデル語一致0件」の候補を通知しない
+SKIP_DIFF_CATEGORY = True      # Trueにすると「別カテゴリ」の候補を通知しない
 
 HEADERS = {
     "User-Agent": (
@@ -38,20 +39,26 @@ MERCARI_UA = (
 
 CATEGORY_GROUPS = {
     "hat": ["キャップ", "ハット", "ニット帽", "ビーニー", "キャスケット", "ベレー", "帽子"],
+    "scarf": ["マフラー", "ストール", "スカーフ", "ネックウォーマー", "ショール"],
     "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム"],
     "bag": ["バッグ", "トート", "ショルダー", "リュック", "バックパック", "ポーチ", "クラッチ", "ボディバッグ", "ハンドバッグ"],
     "shoes": ["スニーカー", "ブーツ", "ローファー", "サンダル", "パンプス", "革靴", "シューズ"],
     "outer": ["ジャケット", "コート", "ブルゾン", "ダウン", "パーカー", "フーディ", "カーディガン", "ベスト", "ジレ"],
-    "tops": ["シャツ", "ブラウス", "ニット", "セーター", "スウェット", "トレーナー", "tシャツ", "カットソー", "ポロシャツ"],
+    "knit": ["ニット", "セーター"],
+    "tops": ["シャツ", "ブラウス", "スウェット", "トレーナー", "tシャツ", "カットソー", "ポロシャツ"],
     "bottoms": ["パンツ", "ジーンズ", "デニム", "スラックス", "チノ", "スカート", "ワンピース", "サロペット", "オールインワン"],
     "wallet": ["財布", "ウォレット", "コインケース", "カードケース", "キーケース"],
+}
+
+ALL_CATEGORY_WORDS = {
+    w.lower() for words in CATEGORY_GROUPS.values() for w in words
 }
 
 NOISE_WORDS = {
     "sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ",
     "ユニセックス", "アイテム詳細", "トップ", "ブランド", "カラー",
     "状態", "美品", "中古", "送料無料", "即購入", "人気", "定番",
-    "タグ表記", "税込", "税抜", "円", "cm", "号",
+    "タグ表記", "税込", "税抜", "円", "cm", "号", "ファッション小物",
     "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ",
     "カート", "お気に入り", "店舗検索", "検索", "メニュー", "利用規約",
     "プライバシーポリシー", "ヘルプ", "ガイド", "トレファク", "トレジャーファクトリー",
@@ -110,21 +117,15 @@ def save_checked_pages(page_set, filepath=CHECKED_PAGES_FILE):
 
 
 def plan_pages_to_visit(checked_pages):
-    """
-    1ページ目（新着）を優先しつつ、すでに調べたページは飛ばし、
-    残りのページからランダムに混ぜて巡回順を作る
-    """
     all_pages = list(range(1, TOTAL_PAGE_POOL + 1))
     unchecked = [p for p in all_pages if p not in checked_pages]
 
-    # 全ページ調べ終わっていたらリセットして再巡回
     if not unchecked:
         print("全ページ巡回完了のため、調査済ページ履歴をリセットして1周目から再開します")
         checked_pages.clear()
         unchecked = all_pages
 
     ordered = []
-    # 1ページ目（新着）が未調査なら最優先
     if 1 in unchecked:
         ordered.append(1)
         unchecked.remove(1)
@@ -162,20 +163,24 @@ def clean_search_keyword(title):
 
 def detect_category_group(text):
     low = (text or "").lower()
-    for group_name, words in CATEGORY_GROUPS.items():
-        for w in words:
+    # スカーフ/マフラー系とニット系を先に判定して取り違えを防ぐ
+    priority_order = ["scarf", "hat", "bag", "shoes", "outer", "knit", "tops", "bottoms", "wallet", "accessory"]
+    for group_name in priority_order:
+        for w in CATEGORY_GROUPS.get(group_name, []):
             if w.lower() in low:
                 return group_name
     return ""
 
 
-def tokenize_clean(text):
+def tokenize_clean(text, exclude_category_words=False):
     cleaned_src = UI_PHRASE_PATTERN.sub(" ", text or "")
     raw_tokens = re.findall(r'[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned_src)
     tokens = []
     for t in raw_tokens:
         low = t.strip(".").lower()
         if len(low) < 2 or low in NOISE_WORDS or UI_PHRASE_PATTERN.search(low):
+            continue
+        if exclude_category_words and low in ALL_CATEGORY_WORDS:
             continue
         if re.fullmatch(r'\d+', low):
             continue
@@ -185,17 +190,23 @@ def tokenize_clean(text):
 
 
 def extract_model_tokens(source_title, detail_text=""):
-    title_tokens = tokenize_clean(source_title)
-    base_set = set(title_tokens)
-    detail_tokens = tokenize_clean(detail_text)
+    """
+    一般カテゴリ語（ニット・マフラー・ジャケット等）を除外した、
+    「本当にモデル名・型番・固有語らしい語」だけを抽出する
+    """
+    title_tokens = tokenize_clean(source_title, exclude_category_words=True)
+    base_set = set(tokenize_clean(source_title, exclude_category_words=False))
+    detail_model_candidates = tokenize_clean(detail_text, exclude_category_words=True)
 
     model_tokens = []
-    for t in detail_tokens:
+    for t in detail_model_candidates:
         if t not in base_set and t not in model_tokens:
             model_tokens.append(t)
 
     if not model_tokens and len(title_tokens) > 1:
-        model_tokens = title_tokens[1:]
+        for t in title_tokens[1:]:
+            if t not in model_tokens:
+                model_tokens.append(t)
 
     return title_tokens, model_tokens
 
@@ -363,11 +374,11 @@ def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detai
             same_cat_prices.append(price)
 
     if len(model_matched_prices) >= 3:
-        return calc_trimmed_median(model_matched_prices), f"モデル一致({len(model_matched_prices)}件)"
+        return calc_trimmed_median(model_matched_prices), f"モデル語一致({len(model_matched_prices)}件)"
     if len(same_cat_prices) >= 3:
         return calc_trimmed_median(same_cat_prices), f"同カテゴリ({len(same_cat_prices)}件)"
     if model_matched_prices:
-        return calc_trimmed_median(model_matched_prices), f"モデル一致少({len(model_matched_prices)}件)"
+        return calc_trimmed_median(model_matched_prices), f"モデル語一致少({len(model_matched_prices)}件)"
     return calc_trimmed_median(all_prices), "全体相場"
 
 
@@ -384,15 +395,17 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
         matched_base = [t for t in base_tokens if t in text_lower]
         cand_cat = detect_category_group(text_lower)
 
-        cat_penalty = 200 if (source_cat and cand_cat and source_cat != cand_cat) else 0
+        is_diff_cat = bool(source_cat and cand_cat and source_cat != cand_cat)
+        cat_penalty = 500 if is_diff_cat else 0
+
         model_ratio = (len(matched_model) / len(model_tokens)) if model_tokens else 0.0
-        no_model_penalty = 80 if (model_tokens and not matched_model) else 0
+        no_model_penalty = 120 if (model_tokens and not matched_model) else 0
 
         score = (
             cat_penalty
             + no_model_penalty
-            - (120 * len(matched_model))
-            - (40 * model_ratio)
+            - (150 * len(matched_model))
+            - (50 * model_ratio)
             - (8 * len(matched_base))
         )
         price_diff = abs(price - target_median)
@@ -405,18 +418,19 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
             matched_model,
             matched_base,
             cand_cat,
-            cat_penalty > 0,
+            is_diff_cat,
         ))
 
     _, _, best_price, best_url, best_model, _, best_cat, is_diff_cat = min(
         scored, key=lambda x: (x[0], x[1])
     )
 
+    # 一般カテゴリ語を除いた「モデル語」が1語以上一致した場合のみモデル一致とする
     has_model_match = len(best_model) > 0
     if has_model_match:
-        match_tag = f"✅モデル一致({','.join(best_model[:3])})"
+        match_tag = f"✅モデル語一致({','.join(best_model[:3])})"
     elif is_diff_cat:
-        match_tag = f"⚠️別カテゴリ注意({source_cat} vs {best_cat})"
+        match_tag = f"⚠️別カテゴリ({source_cat} vs {best_cat})"
     else:
         match_tag = "⚠️別モデル注意(モデル語一致なし)"
 
@@ -545,11 +559,11 @@ def format_discord_card(
     is_diff_cat,
 ):
     if has_model_match and not is_diff_cat:
-        badge = "🟢 モデル一致あり"
+        badge = "🟢 モデル語一致あり"
     elif is_diff_cat:
-        badge = "🔴 別カテゴリ注意"
+        badge = "🔴 別カテゴリ"
     else:
-        badge = "🟡 別モデル注意（要目視）"
+        badge = "🟡 モデル語一致なし（要目視）"
 
     lines = [
         f"**{title}**  {badge}",
@@ -746,9 +760,14 @@ def main():
                                 yahoo_items, yahoo_sold, title, detail_hint
                             )
 
-                        if REQUIRE_MODEL_MATCH and (not has_model_match or is_diff_cat):
+                        if SKIP_DIFF_CATEGORY and is_diff_cat:
                             filtered_model_count += 1
-                            print(f"   -> モデル一致条件を満たさないため通知スキップ: {title}")
+                            print(f"   -> 別カテゴリのため通知スキップ: {title}")
+                            continue
+
+                        if REQUIRE_MODEL_MATCH and not has_model_match:
+                            filtered_model_count += 1
+                            print(f"   -> モデル語一致0件のため通知スキップ: {title}")
                             continue
 
                         card = format_discord_card(
@@ -781,7 +800,7 @@ def main():
     print(
         f"集計完了: 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 抽出対象外={skipped_parse_count}件 / "
-        f"モデル不一致除外={filtered_model_count}件 / 新規通知候補={len(hits)}件"
+        f"モデル/カテゴリ除外={filtered_model_count}件 / 新規通知候補={len(hits)}件"
     )
 
     if hits:
