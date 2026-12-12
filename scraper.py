@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import re
 import time
 import urllib.parse
@@ -10,11 +11,13 @@ from playwright.sync_api import sync_playwright
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
 NOTIFIED_CACHE_FILE = "notified_urls.json"
+CHECKED_PAGES_FILE = "checked_pages.json"
 
 MAX_BUY_PRICE = 10000          # トレファク仕入値 10,000円以下のみ調査
-MIN_PRICE_DIFF = 2000          # フリマ相場がトレファクより2,000円以上高い場合に通知
+MIN_PRICE_DIFF = 1500          # フリマ相場がトレファクより1,500円以上高い場合に通知
 MAX_ITEMS_PER_RUN = 60         # 1回の実行で相場調査する最大件数
-MAX_PAGES = 25                 # 最大何ページ目まで巡回するか
+TOTAL_PAGE_POOL = 40           # ランダム巡回するページ番号の上限（1〜40ページ）
+MAX_PAGES_PER_RUN = 8          # 1回の実行で巡回する最大ページ数
 SLEEP_SEC = 0.45               # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 10          # 1回の実行でDiscordに載せる最大候補数
 REQUIRE_MODEL_MATCH = False    # Trueにすると「モデル語一致0件」の候補を通知しない
@@ -37,8 +40,8 @@ CATEGORY_GROUPS = {
     "hat": ["キャップ", "ハット", "ニット帽", "ビーニー", "キャスケット", "ベレー", "帽子"],
     "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム"],
     "bag": ["バッグ", "トート", "ショルダー", "リュック", "バックパック", "ポーチ", "クラッチ", "ボディバッグ", "ハンドバッグ"],
-    "shoes": ["シューズ", "スニーカー", "ブーツ", "ローファー", "サンダル", "パンプス", "革靴"],
-    "outer": ["コート", "ジャケット", "ブルゾン", "ダウン", "パーカー", "フーディ", "カーディガン", "ベスト", "ジレ"],
+    "shoes": ["スニーカー", "ブーツ", "ローファー", "サンダル", "パンプス", "革靴", "シューズ"],
+    "outer": ["ジャケット", "コート", "ブルゾン", "ダウン", "パーカー", "フーディ", "カーディガン", "ベスト", "ジレ"],
     "tops": ["シャツ", "ブラウス", "ニット", "セーター", "スウェット", "トレーナー", "tシャツ", "カットソー", "ポロシャツ"],
     "bottoms": ["パンツ", "ジーンズ", "デニム", "スラックス", "チノ", "スカート", "ワンピース", "サロペット", "オールインワン"],
     "wallet": ["財布", "ウォレット", "コインケース", "カードケース", "キーケース"],
@@ -82,6 +85,57 @@ def save_notified_urls(url_set, filepath=NOTIFIED_CACHE_FILE):
             json.dump(trimmed, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"通知済み履歴の保存エラー: {e}")
+
+
+def load_checked_pages(filepath=CHECKED_PAGES_FILE):
+    if not os.path.exists(filepath):
+        return set()
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return set(int(p) for p in data if int(p) >= 1)
+    except Exception as e:
+        print(f"調査済ページ履歴の読み込みエラー（新規開始）: {e}")
+    return set()
+
+
+def save_checked_pages(page_set, filepath=CHECKED_PAGES_FILE):
+    try:
+        trimmed = sorted(page_set)
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(trimmed, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"調査済ページ履歴の保存エラー: {e}")
+
+
+def plan_pages_to_visit(checked_pages):
+    """
+    1ページ目（新着）を優先しつつ、すでに調べたページは飛ばし、
+    残りのページからランダムに混ぜて巡回順を作る
+    """
+    all_pages = list(range(1, TOTAL_PAGE_POOL + 1))
+    unchecked = [p for p in all_pages if p not in checked_pages]
+
+    # 全ページ調べ終わっていたらリセットして再巡回
+    if not unchecked:
+        print("全ページ巡回完了のため、調査済ページ履歴をリセットして1周目から再開します")
+        checked_pages.clear()
+        unchecked = all_pages
+
+    ordered = []
+    # 1ページ目（新着）が未調査なら最優先
+    if 1 in unchecked:
+        ordered.append(1)
+        unchecked.remove(1)
+
+    random.shuffle(unchecked)
+    for p in unchecked:
+        if len(ordered) >= MAX_PAGES_PER_RUN:
+            break
+        ordered.append(p)
+
+    return ordered
 
 
 def build_page_url(base_url, page_num):
@@ -152,19 +206,13 @@ def build_model_aware_keyword(base_title, detail_hint=""):
     if not base_kw or not model_tokens:
         return base_kw
 
-    extra = []
     base_low = base_kw.lower()
     for tok in model_tokens:
         if tok.lower() not in base_low and not UI_PHRASE_PATTERN.search(tok):
-            extra.append(tok)
-        if len(extra) >= 2:
-            break
+            combined = f"{base_kw} {tok}".strip()
+            return clean_search_keyword(combined)[:45]
 
-    if not extra:
-        return base_kw
-
-    combined = f"{base_kw} {' '.join(extra)}".strip()
-    return clean_search_keyword(combined)[:45]
+    return base_kw
 
 
 def build_mercari_search_url(keyword):
@@ -324,7 +372,6 @@ def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detai
 
 
 def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, detail_hint=""):
-    """一番モデルが近いYahoo!フリマ候補を返し、(表示文字列, モデル一致したか, 別カテゴリか) を返す"""
     if not yahoo_items or target_median <= 0:
         return "", False, False
 
@@ -497,7 +544,6 @@ def format_discord_card(
     has_model_match,
     is_diff_cat,
 ):
-    """スマホでもパッと見やすい1件分の通知カードを作る"""
     if has_model_match and not is_diff_cat:
         badge = "🟢 モデル一致あり"
     elif is_diff_cat:
@@ -531,7 +577,7 @@ def send_discord_hits(hits):
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    header = "🚨 **トレファク仕入候補（相場より2,000円以上安い）**\n\n"
+    header = "🚨 **トレファク仕入候補（相場より1,500円以上安い）**\n\n"
     chunks = []
     current = header
 
@@ -558,24 +604,22 @@ def send_discord_hits(hits):
 
 def main():
     notified_urls = load_notified_urls()
-    print(f"通知済み履歴読み込み: {len(notified_urls)}件")
+    checked_pages = load_checked_pages()
+    visit_pages = plan_pages_to_visit(checked_pages)
+
+    print(f"通知済み履歴読み込み: {len(notified_urls)}件 / 調査済ページ: {len(checked_pages)}ページ")
+    print(f"今回の巡回ページ順（新着優先＋未調査ランダム）: {visit_pages}")
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
 
     hits = []
     newly_notified_urls = set()
+    newly_checked_pages = set()
     seen_urls = set()
     checked_count = 0
     already_notified_count = 0
     over_budget_count = 0
     skipped_parse_count = 0
     filtered_model_count = 0
-
-    print(f"対象URL: {BASE_TARGET_URL}")
-    print(
-        f"最大調査数: {MAX_ITEMS_PER_RUN}件 / 最大巡回ページ: {MAX_PAGES}ページ / "
-        f"上限仕入: {MAX_BUY_PRICE:,}円 / 差額条件: {MIN_PRICE_DIFF:,}円以上 / "
-        f"モデル一致必須: {REQUIRE_MODEL_MATCH}"
-    )
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -593,7 +637,7 @@ def main():
         mercari_page = context.new_page()
 
         try:
-            for page in range(1, MAX_PAGES + 1):
+            for page in visit_pages:
                 if checked_count >= MAX_ITEMS_PER_RUN:
                     break
 
@@ -602,20 +646,21 @@ def main():
                     res = requests.get(page_url, headers=HEADERS, timeout=15)
                 except Exception as e:
                     print(f"[page {page}] 取得エラー: {e}")
-                    break
+                    continue
 
                 if res.status_code != 200:
-                    print(f"[page {page}] status={res.status_code}（正常取得できず終了）")
-                    break
+                    print(f"[page {page}] status={res.status_code}（スキップ）")
+                    continue
 
                 soup = BeautifulSoup(res.text, "html.parser")
                 items = soup.select("a[href*='/store/']")
                 print(f"[page {page}] status={res.status_code}, リンク数={len(items)}件")
 
                 if not items:
-                    break
+                    newly_checked_pages.add(page)
+                    continue
 
-                new_items_in_page = 0
+                newly_checked_pages.add(page)
 
                 for item in items:
                     if checked_count >= MAX_ITEMS_PER_RUN:
@@ -627,7 +672,6 @@ def main():
                         continue
 
                     seen_urls.add(full_url)
-                    new_items_in_page += 1
 
                     if full_url in notified_urls:
                         already_notified_count += 1
@@ -691,7 +735,7 @@ def main():
                         ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
 
                     print(
-                        f"[{checked_count}] {title} (kw='{used_yahoo_kw}') | トレファク:{buy_price}円 | "
+                        f"[{checked_count}] (p.{page}) {title} (kw='{used_yahoo_kw}') | トレファク:{buy_price}円 | "
                         f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
                         f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
                     )
@@ -726,12 +770,13 @@ def main():
                         hits.append(card)
                         newly_notified_urls.add(full_url)
 
-                if new_items_in_page == 0:
-                    break
-
                 time.sleep(SLEEP_SEC)
         finally:
             browser.close()
+
+    if newly_checked_pages:
+        checked_pages.update(newly_checked_pages)
+        save_checked_pages(checked_pages)
 
     print(
         f"集計完了: 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
