@@ -4,13 +4,14 @@ import time
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
 
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 50      # 1回の実行で相場調査する最大件数
+MAX_ITEMS_PER_RUN = 30      # Playwright併用時はまず30件程度でテスト推奨
 MAX_PAGES = 15              # 最大何ページ目まで巡回するか
 SLEEP_SEC = 0.6             # リクエスト間の待機秒数
 
@@ -22,6 +23,7 @@ HEADERS = {
     "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8",
 }
 
+
 def build_page_url(base_url, page_num):
     if page_num <= 1:
         return base_url
@@ -31,7 +33,8 @@ def build_page_url(base_url, page_num):
     new_query = urllib.parse.urlencode(query, doseq=True)
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
 
-def extract_prices_from_html(html_text, site_name=""):
+
+def extract_prices_from_html(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     prices = []
 
@@ -48,14 +51,28 @@ def extract_prices_from_html(html_text, site_name=""):
             if 500 <= val <= 300000:
                 prices.append(val)
 
-    if not prices and site_name == "mercari":
-        # メルカリのHTML/JSON内に埋め込まれやすい価格パターンも念のため確認
-        for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', html_text):
+    return prices
+
+
+def extract_mercari_prices_from_page(page):
+    prices = []
+    # メルカリの価格要素やテキストから ¥数字 を抽出（UIの固定額誤認を減らすため商品リンク周辺優先）
+    texts = page.evaluate("""() => {
+        const items = Array.from(document.querySelectorAll('a[href*="/item/"], [data-testid*="item"]'));
+        if (items.length > 0) {
+            return items.slice(0, 60).map(el => el.innerText || '');
+        }
+        return [document.body ? document.body.innerText : ''];
+    }""")
+
+    for block in texts:
+        for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', block):
             val = int(m.replace(",", ""))
             if 500 <= val <= 300000:
                 prices.append(val)
 
     return prices
+
 
 def calc_trimmed_median(prices):
     if not prices:
@@ -69,19 +86,47 @@ def calc_trimmed_median(prices):
             prices = trimmed
     return prices[len(prices) // 2]
 
-def get_sold_median_price(site_name, url):
+
+def get_yahoo_fleamarket_sold_price(keyword):
+    q = clean_search_keyword(keyword)
+    if not q:
+        print("   -> yahoo_fleamarket(sold) status=skip, hits=0, trimmed_med=0")
+        return 0
+    encoded = urllib.parse.quote(q)
+    url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         if res.status_code != 200:
-            print(f"   -> {site_name}(sold) status={res.status_code}, hits=0, trimmed_med=0")
+            print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits=0, trimmed_med=0")
             return 0
-        prices = extract_prices_from_html(res.text, site_name=site_name)
+        prices = extract_prices_from_html(res.text)
         med = calc_trimmed_median(prices)
-        print(f"   -> {site_name}(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
+        print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
         return med
     except Exception as e:
-        print(f"   -> {site_name}(sold) error: {e}")
+        print(f"   -> yahoo_fleamarket(sold) error: {e}")
         return 0
+
+
+def get_mercari_sold_price_playwright(mercari_page, keyword):
+    q = clean_search_keyword(keyword)
+    if not q or mercari_page is None:
+        print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
+        return 0
+    encoded = urllib.parse.quote(q)
+    url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
+    try:
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        status = resp.status if resp else 0
+        mercari_page.wait_for_timeout(2500)
+        prices = extract_mercari_prices_from_page(mercari_page)
+        med = calc_trimmed_median(prices)
+        print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
+        return med
+    except Exception as e:
+        print(f"   -> mercari(sold) error: {e}")
+        return 0
+
 
 def clean_search_keyword(title):
     kw = title
@@ -93,43 +138,16 @@ def clean_search_keyword(title):
     kw = re.sub(r'\s+', ' ', kw).strip()
     return kw[:35]
 
-def shorten_keyword(kw):
-    # 長いタイトルでヒットしないとき用に先頭2〜3語に絞る
-    parts = kw.split()
-    if len(parts) >= 2:
-        return " ".join(parts[:2])
-    return kw
-
-def get_mercari_sold_price(keyword):
-    q = clean_search_keyword(keyword)
-    if not q:
-        return 0
-    encoded = urllib.parse.quote(q)
-    url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
-    med = get_sold_median_price("mercari", url)
-    if med == 0:
-        short_q = shorten_keyword(q)
-        if short_q and short_q != q:
-            time.sleep(SLEEP_SEC)
-            short_encoded = urllib.parse.quote(short_q)
-            short_url = f"https://jp.mercari.com/search?keyword={short_encoded}&status=sold_out"
-            med = get_sold_median_price("mercari(short)", short_url)
-    return med
-
-def get_yahoo_fleamarket_sold_price(keyword):
-    q = clean_search_keyword(keyword)
-    if not q:
-        return 0
-    encoded = urllib.parse.quote(q)
-    url = f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
-    return get_sold_median_price("yahoo_fleamarket", url)
 
 def extract_title(text, price_str):
     before_price = text.split(price_str)[0].strip()
     before_price = re.sub(r'^NEW\s*', '', before_price).strip()
-    before_price = re.sub(r'^サイズ[:：]\s*\S+\s*', '', before_price).strip()
+    before_price = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?\S*', '', before_price, flags=re.IGNORECASE).strip()
     before_price = re.sub(r'^(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+', '', before_price).strip()
+    before_price = re.sub(r'[¥￥]\s*$', '', before_price).strip()
+    before_price = re.sub(r'\s+', ' ', before_price).strip()
     return before_price[:40]
+
 
 def main():
     hits = []
@@ -144,99 +162,110 @@ def main():
         f"上限仕入: {MAX_BUY_PRICE:,}円 / 差額条件: {MIN_PRICE_DIFF:,}円以上"
     )
 
-    for page in range(1, MAX_PAGES + 1):
-        if checked_count >= MAX_ITEMS_PER_RUN:
-            break
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=HEADERS["User-Agent"],
+            locale="ja-JP",
+        )
+        mercari_page = context.new_page()
 
-        page_url = build_page_url(BASE_TARGET_URL, page)
         try:
-            res = requests.get(page_url, headers=HEADERS, timeout=15)
-        except Exception as e:
-            print(f"[page {page}] 取得エラー: {e}")
-            break
+            for page in range(1, MAX_PAGES + 1):
+                if checked_count >= MAX_ITEMS_PER_RUN:
+                    break
 
-        if res.status_code != 200:
-            print(f"[page {page}] status={res.status_code}（正常取得できず終了）")
-            break
+                page_url = build_page_url(BASE_TARGET_URL, page)
+                try:
+                    res = requests.get(page_url, headers=HEADERS, timeout=15)
+                except Exception as e:
+                    print(f"[page {page}] 取得エラー: {e}")
+                    break
 
-        soup = BeautifulSoup(res.text, "html.parser")
-        items = soup.select("a[href*='/store/']")
-        print(f"[page {page}] status={res.status_code}, リンク数={len(items)}件")
+                if res.status_code != 200:
+                    print(f"[page {page}] status={res.status_code}（正常取得できず終了）")
+                    break
 
-        if not items:
-            break
+                soup = BeautifulSoup(res.text, "html.parser")
+                items = soup.select("a[href*='/store/']")
+                print(f"[page {page}] status={res.status_code}, リンク数={len(items)}件")
 
-        new_items_in_page = 0
+                if not items:
+                    break
 
-        for item in items:
-            if checked_count >= MAX_ITEMS_PER_RUN:
-                break
+                new_items_in_page = 0
 
-            href = item.get("href", "")
-            full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
-            if not href or full_url in seen_urls:
-                continue
+                for item in items:
+                    if checked_count >= MAX_ITEMS_PER_RUN:
+                        break
 
-            seen_urls.add(full_url)
-            new_items_in_page += 1
+                    href = item.get("href", "")
+                    full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+                    if not href or full_url in seen_urls:
+                        continue
 
-            own_text = " ".join(item.get_text().split())
-            parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
-            combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
+                    seen_urls.add(full_url)
+                    new_items_in_page += 1
 
-            price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
-            if not price_match:
-                skipped_parse_count += 1
-                continue
+                    own_text = " ".join(item.get_text().split())
+                    parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
+                    combined_text = parent_text if re.search(r'[\d,]+\s*(?:円|税込)', parent_text) else own_text
 
-            buy_price = int(price_match.group(1).replace(",", ""))
-            title = extract_title(combined_text, price_match.group(0))
+                    price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
+                    if not price_match:
+                        skipped_parse_count += 1
+                        continue
 
-            if not title or buy_price < 500:
-                skipped_parse_count += 1
-                continue
+                    buy_price = int(price_match.group(1).replace(",", ""))
+                    title = extract_title(combined_text, price_match.group(0))
 
-            if buy_price > MAX_BUY_PRICE:
-                over_budget_count += 1
-                continue
+                    if not title or buy_price < 500:
+                        skipped_parse_count += 1
+                        continue
 
-            checked_count += 1
+                    if buy_price > MAX_BUY_PRICE:
+                        over_budget_count += 1
+                        continue
 
-            mercari_sold = get_mercari_sold_price(title)
-            time.sleep(SLEEP_SEC)
-            yahoo_sold = get_yahoo_fleamarket_sold_price(title)
-            time.sleep(SLEEP_SEC)
+                    checked_count += 1
 
-            valid_prices = []
-            if mercari_sold > 0:
-                valid_prices.append(("メルカリ(売切)", mercari_sold))
-            if yahoo_sold > 0:
-                valid_prices.append(("Yahoo!フリマ(売切)", yahoo_sold))
+                    mercari_sold = get_mercari_sold_price_playwright(mercari_page, title)
+                    time.sleep(SLEEP_SEC)
+                    yahoo_sold = get_yahoo_fleamarket_sold_price(title)
+                    time.sleep(SLEEP_SEC)
 
-            if valid_prices:
-                ref_source, ref_price = max(valid_prices, key=lambda x: x[1])
-                trefac_cheaper_by = ref_price - buy_price
-            else:
-                ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
+                    valid_prices = []
+                    if mercari_sold > 0:
+                        valid_prices.append(("メルカリ(売切)", mercari_sold))
+                    if yahoo_sold > 0:
+                        valid_prices.append(("Yahoo!フリマ(売切)", yahoo_sold))
 
-            print(
-                f"[{checked_count}] {title} | トレファク:{buy_price}円 | "
-                f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
-                f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
-            )
+                    if valid_prices:
+                        ref_source, ref_price = max(valid_prices, key=lambda x: x[1])
+                        trefac_cheaper_by = ref_price - buy_price
+                    else:
+                        ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
 
-            if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-                hits.append(
-                    f"**{title}**\n"
-                    f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
-                    f"{ref_source}売切相場: {ref_price:,}円\n"
-                    f"{full_url}"
-                )
+                    print(
+                        f"[{checked_count}] {title} | トレファク:{buy_price}円 | "
+                        f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
+                        f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
+                    )
 
-        if new_items_in_page == 0:
-            break
+                    if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
+                        hits.append(
+                            f"**{title}**\n"
+                            f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
+                            f"{ref_source}売切相場: {ref_price:,}円\n"
+                            f"{full_url}"
+                        )
 
-        time.sleep(SLEEP_SEC)
+                if new_items_in_page == 0:
+                    break
+
+                time.sleep(SLEEP_SEC)
+        finally:
+            browser.close()
 
     print(
         f"集計完了: 相場調査={checked_count}件 / 10,000円超除外={over_budget_count}件 / "
@@ -246,6 +275,7 @@ def main():
     if hits and WEBHOOK_URL.startswith("http"):
         message = "🚨 **【トレファクが2,000円以上安い候補】**\n\n" + "\n\n---\n\n".join(hits[:8])
         requests.post(WEBHOOK_URL, json={"content": message})
+
 
 if __name__ == "__main__":
     main()
