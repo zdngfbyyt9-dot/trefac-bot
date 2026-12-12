@@ -22,20 +22,20 @@ def get_mercari_median_price(keyword):
         res = requests.get(url, headers=HEADERS, timeout=12)
         prices = [int(p.replace(",", "")) for p in re.findall(r'"price":(\d+)', res.text)]
         prices = [p for p in prices if 500 <= p <= 300000]
+        print(f"   -> mercari status={res.status_code}, len={len(res.text)}, hits={len(prices)}")
         if not prices:
             return 0
         prices.sort()
         return prices[len(prices) // 2]
-    except Exception:
+    except Exception as e:
+        print(f"   -> mercari error: {e}")
         return 0
 
 def extract_title(text, price_str):
     before_price = text.split(price_str)[0].strip()
     before_price = re.sub(r'^NEW\s*', '', before_price).strip()
-    # 「サイズ：〇〇 ブランド名」のような形ならブランド以降を優先
-    m = re.search(r'サイズ[:：]\s*\S+\s+(.+)$', before_price)
-    if m and m.group(1).strip():
-        return m.group(1).strip()[:40]
+    before_price = re.sub(r'^サイズ[:：]\s*\S+\s*', '', before_price).strip()
+    before_price = re.sub(r'^(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+', '', before_price).strip()
     return before_price[:40]
 
 def main():
@@ -63,14 +63,12 @@ def main():
 
         price_match = re.search(r'([\d,]+)\s*(?:円|税込)', combined_text)
         if not price_match:
-            print(f"[SKIP 価格なし] {full_url} | text={own_text[:40]}")
             continue
 
         buy_price = int(price_match.group(1).replace(",", ""))
         title = extract_title(combined_text, price_match.group(0))
 
         if not title or buy_price < 500:
-            print(f"[SKIP 条件外] {full_url} | price={buy_price} | title={title}")
             continue
 
         seen_urls.add(full_url)
