@@ -17,18 +17,18 @@ CHECKED_PAGES_FILE = "checked_pages.json"
 MAX_BUY_PRICE = 10000              # トレファク仕入値 10,000円以下のみ調査
 TARGET_PROFIT_DIFF = 5000          # 目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000              # 本命通知する最低差額（2,000円以上）
-ALWAYS_NOTIFY_BEST_FALLBACK = True # 新規2,000円以上が0件でも、未調査の最大差額候補を1件通知する
-SORT_BY_PROFIT = False             # True: 差額大きい順 / False: はじめに見つかった順
-INITIAL_MAX_ITEMS = 160            # 最低調査時間後の目標調査件数
-HARD_MAX_ITEMS = 600               # 1回の実行で調査する絶対上限件数
+ALWAYS_NOTIFY_BEST_FALLBACK = True # 新規2,000円以上が0件でも、最大差額候補を1件通知する
+SORT_BY_PROFIT = True              # 差額が大きい順に並べる
+INITIAL_MAX_ITEMS = 120            # 最低調査時間後の目標調査件数
+HARD_MAX_ITEMS = 400               # 1回の実行で調査する絶対上限件数
 TOTAL_PAGE_POOL = 150              # ランダム巡回するページ番号の上限（1〜150ページ）
 MAX_PAGES_PER_RUN = 150            # 1回の実行で巡回する最大ページ数
-MIN_RUNTIME_SEC = 600              # 最低調査時間（10分＝600秒は必ず調べる）
-MAX_RUNTIME_SEC = 720              # 経過時間上限（12分＝720秒で安全に終了）
-SLEEP_SEC = 0.35                   # リクエスト間の待機秒数
+MIN_RUNTIME_SEC = 360             # 最低調査時間（360秒かけてじっくり調べる）
+MAX_RUNTIME_SEC = 720              # 経過時間上限（12分＝720秒）
+SLEEP_SEC = 0.4                    # サーバー負荷を抑えつつ丁寧に取得するための待機秒数
 MAX_NOTIFY_ITEMS = 10              # 1回の実行でDiscordに載せる最大候補数（10個）
-REQUIRE_MODEL_MATCH = False        # Trueにすると「モデル語一致0件」の候補を通知しない
-SKIP_DIFF_CATEGORY = True          # 別カテゴリ（マフラー vs ベルト等）の誤認を防ぐためTrue
+REQUIRE_MODEL_MATCH = False        # スキップ禁止：モデル語一致なしでも除外せずバッジで表示
+SKIP_DIFF_CATEGORY = False         # スキップ禁止：カテゴリ違いでも除外せずバッジで表示
 
 HEADERS = {
     "User-Agent": (
@@ -90,7 +90,7 @@ def normalize_item_url(url):
     return u
 
 
-def load_url_set(filepath, cap=6000):
+def load_url_set(filepath, cap=8000):
     if not os.path.exists(filepath):
         return set()
     try:
@@ -103,7 +103,7 @@ def load_url_set(filepath, cap=6000):
     return set()
 
 
-def save_url_set(url_set, filepath, cap=6000):
+def save_url_set(url_set, filepath, cap=8000):
     try:
         cleaned = sorted({normalize_item_url(u) for u in url_set if normalize_item_url(u)})[-cap:]
         with open(filepath, "w", encoding="utf-8") as f:
@@ -171,7 +171,6 @@ def clean_search_keyword(title):
     kw = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"[¥￥:：]", " ", kw)
-    # 末尾や孤立した「.5」などの断片を除去
     kw = re.sub(r"(?:^|\s)\.\d+(?=\s|$)", " ", kw)
     kw = re.sub(r"\s+", " ", kw).strip(" .:-")
     return kw[:35]
@@ -213,12 +212,13 @@ def tokenize_clean(text, exclude_category_words=False):
 
 def extract_model_tokens(source_title, detail_text=""):
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
+    detail_tokens = tokenize_clean(detail_text, exclude_category_words=True)
     meaningful_title = [
         t for t in title_tokens
         if t not in {"sale", "new", "レディース", "メンズ", "キッズ", "ユニセックス"}
     ]
-    model_tokens = meaningful_title if meaningful_title else title_tokens
-    return title_tokens, model_tokens
+    combined = meaningful_title + [t for t in detail_tokens if t not in meaningful_title]
+    return title_tokens, combined[:8]
 
 
 def build_model_aware_keyword(base_title, detail_hint=""):
@@ -266,7 +266,7 @@ def fetch_trefac_detail_info(item_element, item_page_url):
             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
-        res = requests.get(item_page_url, headers=HEADERS, timeout=10)
+        res = requests.get(item_page_url, headers=HEADERS, timeout=12)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
 
@@ -297,10 +297,15 @@ def fetch_trefac_detail_info(item_element, item_page_url):
                 for w in words:
                     if w in page_text and w not in hints:
                         hints.append(w)
+
+            model_codes = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b", page_text)
+            for code in model_codes[:8]:
+                if code not in hints and not UI_PHRASE_PATTERN.search(code):
+                    hints.append(code)
     except Exception:
         pass
 
-    return image_url, " ".join(hints[:12])
+    return image_url, " ".join(hints[:15])
 
 
 def extract_yahoo_items_from_html(html_text):
@@ -406,7 +411,7 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
 
     scored = []
     for price, url, text_lower in yahoo_items:
-        matched_model = [t for t in model_tokens if len(t) >= 3 and t in text_lower]
+        matched_model = [t for t in model_tokens if len(t) >= 2 and t in text_lower]
         matched_base = [t for t in base_tokens if t in text_lower]
         cand_cat = detect_category_group(text_lower)
 
@@ -455,13 +460,13 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
 def extract_mercari_prices_from_page(page):
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=4000)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=3000)
     except Exception:
         pass
 
     blocks = page.evaluate("""() => {
         const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
-        return els.slice(0, 80).map(el => el.innerText || '');
+        return els.slice(0, 60).map(el => el.innerText || '');
     }""")
 
     for block in blocks:
@@ -534,7 +539,7 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
     try:
         resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=15000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(900)
+        mercari_page.wait_for_timeout(700)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -597,7 +602,6 @@ def extract_price_and_title(item, full_url):
 
 
 def compute_best_price_diff(buy_price, mercari_sold, yahoo_sold, yahoo_upper75):
-    """売切中央値（メルカリ・Yahoo）を優先して差額計算し、両方0のときだけ上位75%を見る"""
     med_options = []
     if mercari_sold > 0:
         med_options.append(("メルカリ(売切)", mercari_sold, mercari_sold - buy_price))
@@ -682,7 +686,7 @@ def send_discord_hits(hits):
             print(f"Discord通知 [{idx}] status={res.status_code}")
             if res.status_code >= 400:
                 print(f"Discord通知エラー本文: {res.text[:300]}")
-            time.sleep(0.5)
+            time.sleep(0.4)
         except Exception as e:
             print(f"Discord通知送信例外: {e}")
 
@@ -697,15 +701,15 @@ def should_stop_loop(elapsed, checked_count, found_2000_plus):
         print(f"絶対調査上限（{HARD_MAX_ITEMS}件）に到達したため巡回を終了します")
         return True
     if found_2000_plus and checked_count >= INITIAL_MAX_ITEMS:
-        print(f"最低10分（{MIN_RUNTIME_SEC}秒）調査完了＆2,000円以上確保のため巡回を終了します")
+        print(f"最低調査時間完了＆2,000円以上確保のため巡回を終了します")
         return True
     return False
 
 
 def main():
     start_time = time.monotonic()
-    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=4000)
-    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=6000)
+    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=8000)
+    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=8000)
     checked_pages = load_checked_pages()
 
     print(
@@ -714,8 +718,8 @@ def main():
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
-        f"調査時間: 最低{MIN_RUNTIME_SEC}秒（10分）〜最大{MAX_RUNTIME_SEC}秒 / "
-        f"利益目標: {MIN_PRICE_DIFF:,}円以上（最大{MAX_NOTIFY_ITEMS}件通知）"
+        f"調査時間: 最低{MIN_RUNTIME_SEC}秒〜最大{MAX_RUNTIME_SEC}秒 / "
+        f"利益目標: {MIN_PRICE_DIFF:,}円以上（最大{MAX_NOTIFY_ITEMS}件通知・スキップ禁止モード）"
     )
 
     profit_candidates = []
@@ -726,10 +730,9 @@ def main():
     newly_checked_pages = set()
     seen_urls = set()
     checked_count = 0
-    already_known_count = 0
+    already_notified_count = 0
     over_budget_count = 0
     skipped_parse_count = 0
-    filtered_model_count = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -766,7 +769,7 @@ def main():
 
                     page_url = build_page_url(BASE_TARGET_URL, page)
                     try:
-                        res = requests.get(page_url, headers=HEADERS, timeout=15)
+                        res = requests.get(page_url, headers=HEADERS, timeout=12)
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         continue
@@ -779,14 +782,14 @@ def main():
                     items = soup.select("a[href*='/store/']")
                     print(
                         f"[page {page}] status={res.status_code}, リンク数={len(items)}件 "
-                        f"(経過:{int(elapsed)}s / 最低600s / 2000円以上:{found_2000_plus})"
+                        f"(経過:{int(elapsed)}s / 最低{MIN_RUNTIME_SEC}s / 2000円以上:{found_2000_plus})"
                     )
 
                     if not items:
                         if page != 1:
                             newly_checked_pages.add(page)
                         if time.monotonic() - start_time < MIN_RUNTIME_SEC:
-                            time.sleep(0.5)
+                            time.sleep(0.3)
                         continue
 
                     if page != 1:
@@ -810,8 +813,9 @@ def main():
                             skipped_parse_count += 1
                             continue
 
-                        if full_url in checked_urls or full_url in notified_urls:
-                            already_known_count += 1
+                        # すでに通知済みのURLだけ二重通知防止のためにスキップ
+                        if full_url in notified_urls:
+                            already_notified_count += 1
                             continue
 
                         buy_price, title = extract_price_and_title(item, full_url)
@@ -826,6 +830,7 @@ def main():
                         checked_count += 1
                         newly_checked_urls.add(full_url)
 
+                        # 1個ずつ商品詳細ページ・メルカリ売切・Yahooフリマ売切を詳しく調査
                         image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
                         model_kw = build_model_aware_keyword(title, detail_hint)
                         base_kw = clean_search_keyword(title)
@@ -865,14 +870,6 @@ def main():
                                 yahoo_items, yahoo_sold or yahoo_upper75, title, detail_hint
                             )
 
-                        if SKIP_DIFF_CATEGORY and is_diff_cat:
-                            filtered_model_count += 1
-                            continue
-
-                        if REQUIRE_MODEL_MATCH and not has_model_match:
-                            filtered_model_count += 1
-                            continue
-
                         if trefac_cheaper_by is not None:
                             card_payload = {
                                 "title": title,
@@ -893,20 +890,20 @@ def main():
 
                             if trefac_cheaper_by >= MIN_PRICE_DIFF:
                                 found_2000_plus = True
-                                print(f"   -> ★ 2,000円以上差額の新規候補を発見！ (+{trefac_cheaper_by:,}円)")
+                                print(f"   -> ★ 2,000円以上差額の候補を発見！ (+{trefac_cheaper_by:,}円)")
                                 profit_candidates.append((trefac_cheaper_by, card_payload))
                                 newly_notified_urls.add(full_url)
                             elif best_fallback_candidate is None or trefac_cheaper_by > best_fallback_candidate[0]:
                                 best_fallback_candidate = (trefac_cheaper_by, card_payload)
 
                     if checked_count == page_checked_before and (time.monotonic() - start_time) < MIN_RUNTIME_SEC:
-                        time.sleep(1.0)
+                        time.sleep(0.5)
                     else:
                         time.sleep(SLEEP_SEC)
 
                 if (time.monotonic() - start_time) < MIN_RUNTIME_SEC:
                     print(
-                        f"全ページ巡回完了時点で経過{int(time.monotonic() - start_time)}s（最低600s未満）のため、"
+                        f"全ページ巡回完了時点で経過{int(time.monotonic() - start_time)}s（最低{MIN_RUNTIME_SEC}s未満）のため、"
                         f"履歴をリセットして再巡回します"
                     )
                     checked_pages.clear()
@@ -925,7 +922,7 @@ def main():
         best_diff, best_payload = best_fallback_candidate
         hits.append(format_discord_card(**best_payload, is_fallback_best=True))
         newly_notified_urls.add(best_payload["full_url"])
-        print(f"   -> 新規2,000円以上は未達のため、今回最大差額（+{best_diff:,}円）の候補を1件通知します")
+        print(f"   -> 2,000円以上は未達のため、今回最大差額（+{best_diff:,}円）の候補を1件通知します")
 
     if newly_checked_pages:
         checked_pages.update(newly_checked_pages)
@@ -933,20 +930,19 @@ def main():
 
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
-        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=6000)
+        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=8000)
 
     elapsed_total = int(time.monotonic() - start_time)
     print(
-        f"集計完了({elapsed_total}s): 相場調査={checked_count}件 / 既知スキップ={already_known_count}件 / "
+        f"集計完了({elapsed_total}s): 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 抽出対象外={skipped_parse_count}件 / "
-        f"モデル/カテゴリ除外={filtered_model_count}件 / 通知候補={len(hits)}件 / "
-        f"2000円以上達成={found_2000_plus}"
+        f"通知候補={len(hits)}件 / 2000円以上達成={found_2000_plus}"
     )
 
     if hits:
         send_discord_hits(hits)
         notified_urls.update(newly_notified_urls)
-        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=4000)
+        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=8000)
 
 
 if __name__ == "__main__":
