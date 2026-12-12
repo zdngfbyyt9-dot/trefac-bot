@@ -6,11 +6,7 @@ import requests
 from bs4 import BeautifulSoup
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
-
-# ブラウザで「10,000円以下」や狙いたい条件で絞り込んだ検索結果URLを貼る
-# 例: "https://www.trefac.jp/store/search/?sort=new"
 BASE_TARGET_URL = "https://www.trefac.jp/store/search/?sort=new"
-
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
 MAX_ITEMS_PER_RUN = 150     # 1回の実行で相場調査する最大件数
@@ -63,6 +59,9 @@ def calc_trimmed_median(prices):
 def get_sold_median_price(site_name, url):
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
+        if res.status_code != 200:
+            print(f"   -> {site_name}(sold) status={res.status_code}, hits=0, trimmed_med=0")
+            return 0
         prices = extract_prices_from_html(res.text)
         med = calc_trimmed_median(prices)
         print(f"   -> {site_name}(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
@@ -110,6 +109,10 @@ def main():
             res = requests.get(page_url, headers=HEADERS, timeout=15)
         except Exception as e:
             print(f"[page {page}] 取得エラー: {e}")
+            break
+
+        if res.status_code != 200:
+            print(f"[page {page}] status={res.status_code}（正常取得できず終了）")
             break
 
         soup = BeautifulSoup(res.text, "html.parser")
