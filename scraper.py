@@ -63,3 +63,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+requests.post(os.environ["DISCORD_WEBHOOK"], json={"content": "✅ テスト通知：Discordとの接続に成功しました！"})
