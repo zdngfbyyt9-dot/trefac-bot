@@ -56,13 +56,10 @@ def extract_prices_from_html(html_text):
 
 def extract_mercari_prices_from_page(page):
     prices = []
-    # メルカリの価格要素やテキストから ¥数字 を抽出（UIの固定額誤認を減らすため商品リンク周辺優先）
+    # 商品カード／リンク単位のテキストから価格を拾う（ページ全体の共通UI数字を避ける）
     texts = page.evaluate("""() => {
-        const items = Array.from(document.querySelectorAll('a[href*="/item/"], [data-testid*="item"]'));
-        if (items.length > 0) {
-            return items.slice(0, 60).map(el => el.innerText || '');
-        }
-        return [document.body ? document.body.innerText : ''];
+        const cards = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
+        return cards.slice(0, 60).map(el => el.innerText || '');
     }""")
 
     for block in texts:
@@ -85,6 +82,17 @@ def calc_trimmed_median(prices):
         if trimmed:
             prices = trimmed
     return prices[len(prices) // 2]
+
+
+def clean_search_keyword(title):
+    kw = title
+    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
+    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
+    kw = re.sub(r'[¥￥]', ' ', kw)
+    kw = re.sub(r'\s+', ' ', kw).strip()
+    return kw[:35]
 
 
 def get_yahoo_fleamarket_sold_price(keyword):
@@ -126,17 +134,6 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
     except Exception as e:
         print(f"   -> mercari(sold) error: {e}")
         return 0
-
-
-def clean_search_keyword(title):
-    kw = title
-    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
-    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
-    kw = re.sub(r'[¥￥]', ' ', kw)
-    kw = re.sub(r'\s+', ' ', kw).strip()
-    return kw[:35]
 
 
 def extract_title(text, price_str):
