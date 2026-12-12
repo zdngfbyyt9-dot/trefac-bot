@@ -47,10 +47,18 @@ NOISE_WORDS = {
     "sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ",
     "ユニセックス", "アイテム詳細", "トップ", "ブランド", "カラー",
     "状態", "美品", "中古", "送料無料", "即購入", "人気", "定番",
-    "タグ表記", "税込", "税抜", "円", "cm", "号", "ブラック", "ホワイト",
-    "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
-    "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー"
+    "タグ表記", "税込", "税抜", "円", "cm", "号",
+    "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ",
+    "カート", "お気に入り", "店舗検索", "検索", "メニュー", "利用規約",
+    "プライバシーポリシー", "ヘルプ", "ガイド", "トレファク", "トレジャーファクトリー",
+    "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン",
+    "レッド", "ブルー", "グリーン", "イエロー", "ピンク", "パープル",
+    "オレンジ", "ゴールド", "シルバー"
 }
+
+UI_PHRASE_PATTERN = re.compile(
+    r'(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー)'
+)
 
 
 def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
@@ -86,7 +94,8 @@ def build_page_url(base_url, page_num):
 
 
 def clean_search_keyword(title):
-    kw = title
+    kw = title or ""
+    kw = UI_PHRASE_PATTERN.sub(" ", kw)
     kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
     kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
     kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
@@ -106,11 +115,12 @@ def detect_category_group(text):
 
 
 def tokenize_clean(text):
-    raw_tokens = re.findall(r'[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', text or "")
+    cleaned_src = UI_PHRASE_PATTERN.sub(" ", text or "")
+    raw_tokens = re.findall(r'[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned_src)
     tokens = []
     for t in raw_tokens:
         low = t.strip(".").lower()
-        if len(low) < 2 or low in NOISE_WORDS:
+        if len(low) < 2 or low in NOISE_WORDS or UI_PHRASE_PATTERN.search(low):
             continue
         if re.fullmatch(r'\d+', low):
             continue
@@ -136,7 +146,6 @@ def extract_model_tokens(source_title, detail_text=""):
 
 
 def build_model_aware_keyword(base_title, detail_hint=""):
-    """ベース検索語にモデル名・型番・特徴語を1〜2語だけ足した検索語を作る"""
     base_kw = clean_search_keyword(base_title)
     _, model_tokens = extract_model_tokens(base_title, detail_hint)
     if not base_kw or not model_tokens:
@@ -145,7 +154,7 @@ def build_model_aware_keyword(base_title, detail_hint=""):
     extra = []
     base_low = base_kw.lower()
     for tok in model_tokens:
-        if tok.lower() not in base_low:
+        if tok.lower() not in base_low and not UI_PHRASE_PATTERN.search(tok):
             extra.append(tok)
         if len(extra) >= 2:
             break
@@ -154,11 +163,11 @@ def build_model_aware_keyword(base_title, detail_hint=""):
         return base_kw
 
     combined = f"{base_kw} {' '.join(extra)}".strip()
-    return combined[:45]
+    return clean_search_keyword(combined)[:45]
 
 
 def build_mercari_search_url(keyword):
-    q = (keyword or "").strip()
+    q = clean_search_keyword(keyword)
     if not q:
         return ""
     encoded = urllib.parse.quote(q)
@@ -166,7 +175,7 @@ def build_mercari_search_url(keyword):
 
 
 def build_yahoo_fleamarket_search_url(keyword):
-    q = (keyword or "").strip()
+    q = clean_search_keyword(keyword)
     if not q:
         return ""
     encoded = urllib.parse.quote(q)
@@ -191,6 +200,10 @@ def fetch_trefac_detail_info(item_element, item_page_url):
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
 
+            # ヘッダー・フッター・ナビなどのUI要素を除去してから本文を読む
+            for tag in soup.select("header, footer, nav, script, style, noscript"):
+                tag.decompose()
+
             if not image_url:
                 og = soup.select_one('meta[property="og:image"]')
                 if og and og.get("content"):
@@ -204,23 +217,26 @@ def fetch_trefac_detail_info(item_element, item_page_url):
 
             for el in soup.select(".breadcrumb, .pankuzu, h1, h2, .item_name, .goods_name, .detail_title, .item_info, .item_spec"):
                 txt = " ".join(el.get_text(" ").split())
-                if 2 <= len(txt) <= 140 and txt not in hints:
+                txt = UI_PHRASE_PATTERN.sub(" ", txt).strip()
+                if 2 <= len(txt) <= 120 and txt not in hints:
                     hints.append(txt)
 
             page_text = " ".join(soup.get_text(" ").split())
+            page_text = UI_PHRASE_PATTERN.sub(" ", page_text)
+
             for _, words in CATEGORY_GROUPS.items():
                 for w in words:
                     if w in page_text and w not in hints:
                         hints.append(w)
 
             model_codes = re.findall(r'\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b', page_text)
-            for code in model_codes[:10]:
-                if code not in hints:
+            for code in model_codes[:8]:
+                if code not in hints and not UI_PHRASE_PATTERN.search(code):
                     hints.append(code)
     except Exception:
         pass
 
-    return image_url, " ".join(hints[:14])
+    return image_url, " ".join(hints[:12])
 
 
 def extract_yahoo_items_from_html(html_text):
@@ -281,7 +297,6 @@ def calc_trimmed_median(prices):
 
 
 def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detail_hint=""):
-    """モデル語一致・同カテゴリを優先した相場（中央値）と理由ラベルを返す"""
     if not yahoo_items:
         return calc_trimmed_median(fallback_prices), "全体相場"
 
@@ -406,8 +421,7 @@ def get_yahoo_fleamarket_data(base_title, detail_hint=""):
         used_kw = model_kw or base_kw
         status, yahoo_items, fallback_prices = fetch_yahoo_raw(used_kw)
 
-        # モデル語付き検索でヒットが少なすぎる場合はベース語にフォールバック
-        if status == 200 and len(yahoo_items) < 3 and model_kw and model_kw != base_kw:
+        if status != 200 or (status == 200 and len(yahoo_items) < 3 and model_kw and model_kw != base_kw):
             time.sleep(SLEEP_SEC)
             b_status, b_items, b_fallback = fetch_yahoo_raw(base_kw)
             if b_status == 200 and len(b_items) > len(yahoo_items):
@@ -415,7 +429,7 @@ def get_yahoo_fleamarket_data(base_title, detail_hint=""):
                 status, yahoo_items, fallback_prices = b_status, b_items, b_fallback
 
         if status != 200:
-            print(f"   -> yahoo_fleamarket(sold) status={status}, hits=0, trimmed_med=0")
+            print(f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, hits=0, trimmed_med=0")
             return 0, "", [], used_kw
 
         med, basis_label = calc_model_priority_median(
@@ -453,6 +467,7 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
 
 def extract_title(text, price_str):
     before_price = text.split(price_str)[0].strip()
+    before_price = UI_PHRASE_PATTERN.sub(" ", before_price).strip()
     before_price = re.sub(r'^NEW\s*', '', before_price).strip()
     before_price = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?\S*', '', before_price, flags=re.IGNORECASE).strip()
     before_price = re.sub(
