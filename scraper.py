@@ -32,6 +32,24 @@ MERCARI_UA = (
     "Chrome/126.0.0.0 Safari/537.36"
 )
 
+CATEGORY_GROUPS = {
+    "hat": ["キャップ", "ハット", "ニット帽", "ビーニー", "キャスケット", "ベレー", "帽子"],
+    "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム"],
+    "bag": ["バッグ", "トート", "ショルダー", "リュック", "バックパック", "ポーチ", "クラッチ", "ボディバッグ", "ハンドバッグ"],
+    "shoes": ["シューズ", "スニーカー", "ブーツ", "ローファー", "サンダル", "パンプス", "革靴"],
+    "outer": ["コート", "ジャケット", "ブルゾン", "ダウン", "パーカー", "フーディ", "カーディガン", "ベスト", "ジレ"],
+    "tops": ["シャツ", "ブラウス", "ニット", "セーター", "スウェット", "トレーナー", "tシャツ", "カットソー", "ポロシャツ"],
+    "bottoms": ["パンツ", "ジーンズ", "デニム", "スラックス", "チノ", "スカート", "ワンピース", "サロペット", "オールインワン"],
+    "wallet": ["財布", "ウォレット", "コインケース", "カードケース", "キーケース"],
+}
+
+NOISE_WORDS = {
+    "sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ",
+    "ユニセックス", "アイテム詳細", "トップ", "ブランド", "カラー",
+    "状態", "美品", "中古", "送料無料", "即購入", "人気", "定番",
+    "タグ表記", "税込", "税抜", "円", "cm", "号"
+}
+
 
 def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
     if not os.path.exists(filepath):
@@ -48,7 +66,6 @@ def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
 
 def save_notified_urls(url_set, filepath=NOTIFIED_CACHE_FILE):
     try:
-        # 肥大化防止のため最新2,000件まで保持
         trimmed = sorted(url_set)[-2000:]
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(trimmed, f, ensure_ascii=False, indent=2)
@@ -71,22 +88,49 @@ def clean_search_keyword(title):
     kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
     kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
     kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
+    kw = re.sub(r'(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])', ' ', kw, flags=re.IGNORECASE)
     kw = re.sub(r'[¥￥]', ' ', kw)
     kw = re.sub(r'\s+', ' ', kw).strip()
     return kw[:35]
 
 
-def extract_match_tokens(title):
-    cleaned = clean_search_keyword(title)
-    raw_tokens = re.findall(r'[A-Za-z0-9\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', cleaned)
-    ignore_tokens = {"sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ", "ユニセックス"}
+def detect_category_group(text):
+    low = (text or "").lower()
+    for group_name, words in CATEGORY_GROUPS.items():
+        for w in words:
+            if w.lower() in low:
+                return group_name
+    return ""
+
+
+def tokenize_clean(text):
+    raw_tokens = re.findall(r'[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}', text or "")
     tokens = []
     for t in raw_tokens:
-        low = t.lower()
-        if low not in ignore_tokens and low not in tokens:
+        low = t.strip(".").lower()
+        if len(low) < 2 or low in NOISE_WORDS:
+            continue
+        if re.fullmatch(r'\d+', low):
+            continue
+        if low not in tokens:
             tokens.append(low)
     return tokens
+
+
+def extract_model_tokens(source_title, detail_text=""):
+    title_tokens = set(tokenize_clean(source_title))
+    detail_tokens = tokenize_clean(detail_text)
+
+    model_tokens = []
+    for t in detail_tokens:
+        if t not in title_tokens and t not in model_tokens:
+            model_tokens.append(t)
+
+    if not model_tokens:
+        all_t = tokenize_clean(f"{source_title} {detail_text}")
+        model_tokens = all_t[1:] if len(all_t) > 1 else all_t
+
+    return list(title_tokens), model_tokens
 
 
 def build_mercari_search_url(keyword):
@@ -105,7 +149,10 @@ def build_yahoo_fleamarket_search_url(keyword):
     return f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
 
 
-def extract_trefac_image_url(item_element, item_page_url):
+def fetch_trefac_detail_info(item_element, item_page_url):
+    image_url = ""
+    hints = []
+
     img = item_element.select_one("img")
     if not img and item_element.parent:
         img = item_element.parent.select_one("img")
@@ -113,24 +160,43 @@ def extract_trefac_image_url(item_element, item_page_url):
     if img:
         src = img.get("data-src") or img.get("src") or ""
         if src and not src.startswith("data:"):
-            return src if src.startswith("http") else f"https://www.trefac.jp{src}"
+            image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
         res = requests.get(item_page_url, headers=HEADERS, timeout=10)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
-            og = soup.select_one('meta[property="og:image"]')
-            if og and og.get("content"):
-                return og["content"]
-            detail_img = soup.select_one("img[src*='/store/'], img[src*='trefac']")
-            if detail_img:
-                src = detail_img.get("src") or ""
-                if src:
-                    return src if src.startswith("http") else f"https://www.trefac.jp{src}"
+
+            if not image_url:
+                og = soup.select_one('meta[property="og:image"]')
+                if og and og.get("content"):
+                    image_url = og["content"]
+                else:
+                    detail_img = soup.select_one("img[src*='/store/'], img[src*='trefac']")
+                    if detail_img:
+                        src = detail_img.get("src") or ""
+                        if src:
+                            image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
+
+            for el in soup.select(".breadcrumb, .pankuzu, h1, h2, .item_name, .goods_name, .detail_title, .item_info"):
+                txt = " ".join(el.get_text(" ").split())
+                if 2 <= len(txt) <= 120 and txt not in hints:
+                    hints.append(txt)
+
+            page_text = " ".join(soup.get_text(" ").split())
+            for _, words in CATEGORY_GROUPS.items():
+                for w in words:
+                    if w in page_text and w not in hints:
+                        hints.append(w)
+
+            model_codes = re.findall(r'\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b', page_text)
+            for code in model_codes[:8]:
+                if code not in hints:
+                    hints.append(code)
     except Exception:
         pass
 
-    return ""
+    return image_url, " ".join(hints[:12])
 
 
 def extract_yahoo_items_from_html(html_text):
@@ -177,29 +243,50 @@ def extract_yahoo_items_from_html(html_text):
     return items, fallback_prices
 
 
-def find_best_matching_yahoo_item(yahoo_items, target_median, source_title):
+def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, detail_hint=""):
     if not yahoo_items or target_median <= 0:
         return ""
 
-    tokens = extract_match_tokens(source_title)
+    base_tokens, model_tokens = extract_model_tokens(source_title, detail_hint)
+    source_cat = detect_category_group(f"{source_title} {detail_hint}")
+
     scored = []
     for price, url, text_lower in yahoo_items:
-        matched = [t for t in tokens if t in text_lower]
-        hit_count = len(matched)
+        matched_model = [t for t in model_tokens if t in text_lower]
+        matched_base = [t for t in base_tokens if t in text_lower]
+        cand_cat = detect_category_group(text_lower)
+
+        cat_penalty = 100 if (source_cat and cand_cat and source_cat != cand_cat) else 0
+        model_score = -50 * len(matched_model) - 5 * len(matched_base)
         price_diff = abs(price - target_median)
-        scored.append((hit_count, price_diff, price, url, matched))
 
-    matched_only = [s for s in scored if s[0] > 0]
-    pool = matched_only if matched_only else scored
+        scored.append((
+            cat_penalty,
+            model_score,
+            price_diff,
+            price,
+            url,
+            matched_model,
+            matched_base,
+            cand_cat,
+        ))
 
-    best_hit_count, _, best_price, best_url, best_matched = min(
-        pool, key=lambda x: (-x[0], x[1])
+    best_cat_pen, _, _, best_price, best_url, best_model, best_base, best_cat = min(
+        scored, key=lambda x: (x[0], x[1], x[2])
     )
-    if best_hit_count > 0:
-        label = f"一致:{','.join(best_matched[:4])}"
+
+    notes = []
+    if best_model:
+        notes.append(f"モデル一致:{','.join(best_model[:4])}")
+    elif best_base:
+        notes.append(f"基本一致:{','.join(best_base[:3])}（同一モデル未確認）")
     else:
-        label = "語句一致なし・価格近接"
-    return f"{best_url} （{best_price:,}円 / {label}）"
+        notes.append("同一モデル未確認・価格近接")
+
+    if best_cat_pen > 0:
+        notes.append(f"別カテゴリ注意({source_cat} vs {best_cat})")
+
+    return f"{best_url} （{best_price:,}円 / {' / '.join(notes)}）"
 
 
 def extract_mercari_prices_from_page(page):
@@ -239,25 +326,25 @@ def calc_trimmed_median(prices):
     return prices[len(prices) // 2]
 
 
-def get_yahoo_fleamarket_data(keyword, source_title):
+def get_yahoo_fleamarket_data(keyword, source_title, detail_hint=""):
     url = build_yahoo_fleamarket_search_url(keyword)
     if not url:
         print("   -> yahoo_fleamarket(sold) status=skip, hits=0, trimmed_med=0")
-        return 0, ""
+        return 0, "", []
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits=0, trimmed_med=0")
-            return 0, ""
+            return 0, "", []
         yahoo_items, fallback_prices = extract_yahoo_items_from_html(res.text)
         prices = [p for p, _, _ in yahoo_items] if yahoo_items else fallback_prices
         med = calc_trimmed_median(prices)
-        best_info = find_best_matching_yahoo_item(yahoo_items, med, source_title)
+        best_info = find_best_matching_yahoo_item(yahoo_items, med, source_title, detail_hint)
         print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
-        return med, best_info
+        return med, best_info, yahoo_items
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
-        return 0, ""
+        return 0, "", []
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
@@ -282,7 +369,11 @@ def extract_title(text, price_str):
     before_price = text.split(price_str)[0].strip()
     before_price = re.sub(r'^NEW\s*', '', before_price).strip()
     before_price = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?\S*', '', before_price, flags=re.IGNORECASE).strip()
-    before_price = re.sub(r'^(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+', '', before_price).strip()
+    before_price = re.sub(
+        r'^(?!(?:L\.L\.|D\.A\.|A\.P\.C\.))(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+',
+        '',
+        before_price,
+    ).strip()
     before_price = re.sub(r'[¥￥]\s*$', '', before_price).strip()
     before_price = re.sub(r'\s+', ' ', before_price).strip()
     return before_price[:40]
@@ -292,8 +383,8 @@ def send_discord_hits(hits):
     if not hits:
         print("Discord通知: 新規対象候補0件のため送信スキップ")
         return
-    if not WEBHOOK_URL.startswith("http"):
-        print("Discord通知: DISCORD_WEBHOOK が未設定のため送信スキップ")
+    if not WEBHOOK_URL or not WEBHOOK_URL.startswith("http"):
+        print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
     header = "🚨 **【トレファクが2,000円以上安い候補】**\n\n"
@@ -324,6 +415,7 @@ def send_discord_hits(hits):
 def main():
     notified_urls = load_notified_urls()
     print(f"通知済み履歴読み込み: {len(notified_urls)}件")
+    print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
 
     hits = []
     newly_notified_urls = set()
@@ -423,7 +515,7 @@ def main():
 
                     mercari_sold = get_mercari_sold_price_playwright(mercari_page, title)
                     time.sleep(SLEEP_SEC)
-                    yahoo_sold, yahoo_best_info = get_yahoo_fleamarket_data(title, title)
+                    yahoo_sold, yahoo_best_info, yahoo_items = get_yahoo_fleamarket_data(title, title)
                     time.sleep(SLEEP_SEC)
 
                     valid_prices = []
@@ -445,7 +537,12 @@ def main():
                     )
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-                        image_url = extract_trefac_image_url(item, full_url)
+                        image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
+                        if detail_hint and yahoo_items:
+                            yahoo_best_info = find_best_matching_yahoo_item(
+                                yahoo_items, yahoo_sold, title, detail_hint
+                            )
+
                         link_lines = [
                             f"・トレファク: {full_url}",
                             f"・Yahoo!フリマ候補: {yahoo_best_info}" if yahoo_best_info else "",
