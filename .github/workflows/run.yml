@@ -2,7 +2,7 @@ name: Trefac Arbitrage Scraper
 
 on:
   schedule:
-    # UTC 01:00 = 日本時間 10:00（必要に応じてCronは調整してください）
+    # UTC 01:00 = 日本時間 10:00（必要に応じて増やしたり時刻を変えたりできるよ）
     - cron: "0 1 * * *"
   workflow_dispatch:
 
@@ -12,7 +12,7 @@ permissions:
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -32,14 +32,16 @@ jobs:
         run: |
           python -m playwright install --with-deps chromium
 
-      - name: Restore notified URLs cache
-        id: cache-notified
+      - name: Restore cache (notified URLs & checked pages)
+        id: cache-state
         uses: actions/cache@v4
         with:
-          path: notified_urls.json
-          key: trefac-notified-urls-${{ github.run_id }}
+          path: |
+            notified_urls.json
+            checked_pages.json
+          key: trefac-state-${{ github.run_id }}
           restore-keys: |
-            trefac-notified-urls-
+            trefac-state-
 
       - name: Run scraper
         env:
@@ -47,9 +49,11 @@ jobs:
         run: |
           python scraper.py
 
-      - name: Save notified URLs cache
+      - name: Save cache (notified URLs & checked pages)
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: notified_urls.json
-          key: trefac-notified-urls-${{ github.run_id }}
+          path: |
+            notified_urls.json
+            checked_pages.json
+          key: trefac-state-${{ github.run_id }}
