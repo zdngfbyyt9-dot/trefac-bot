@@ -1,0 +1,65 @@
+import os
+import re
+import time
+import urllib.parse
+import requests
+from bs4 import BeautifulSoup
+
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
+TARGET_URL = "https://www.trefac.jp/store/search/?sort=new"
+MIN_PROFIT = 1500
+SHIPPING = 750
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+}
+
+def get_mercari_median_price(keyword):
+    encoded = urllib.parse.quote(keyword)
+    url = f"https://jp.mercari.com/search?keyword={encoded}&status=sold_out"
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=15)
+        prices = [int(p.replace(",", "")) for p in re.findall(r'"price":(\d+)', res.text)]
+        prices = [p for p in prices if 500 <= p <= 300000]
+        if not prices:
+            return 0
+        prices.sort()
+        return prices[len(prices) // 2]
+    except Exception:
+        return 0
+
+def main():
+    res = requests.get(TARGET_URL, headers=HEADERS, timeout=15)
+    soup = BeautifulSoup(res.text, "html.parser")
+    items = soup.select("a[href*='/store/']")[:15]
+    hits = []
+
+    for item in items:
+        text = " ".join(item.get_text().split())
+        price_match = re.search(r'([\d,]+)円', text)
+        if not price_match:
+            continue
+
+        buy_price = int(price_match.group(1).replace(",", ""))
+        title = text.split(price_match.group(0))[0].strip()[:40]
+        href = item.get("href", "")
+        full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+
+        if not title or buy_price < 500:
+            continue
+
+        market_price = get_mercari_median_price(title)
+        if market_price > 0:
+            profit = int(market_price * 0.9 - buy_price - SHIPPING)
+            if profit >= MIN_PROFIT:
+                hits.append(
+                    f"**{title}**\n仕入: {buy_price:,}円 / メルカリ相場目安: {market_price:,}円\n**見込み利益: +{profit:,}円**\n{full_url}"
+                )
+        time.sleep(2)
+
+    if hits and WEBHOOK_URL.startswith("http"):
+        message = "🚨 **【利益候補アラート】**\n\n" + "\n\n---\n\n".join(hits[:5])
+        requests.post(WEBHOOK_URL, json={"content": message})
+
+if __name__ == "__main__":
+    main()
