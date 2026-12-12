@@ -633,13 +633,16 @@ def send_discord_hits(hits):
 
 
 def should_stop_loop(elapsed, checked_count, found_5000_plus):
+    # 最低10分（600秒）は絶対に途中で止めない
+    if elapsed < MIN_RUNTIME_SEC:
+        return False
     if elapsed >= MAX_RUNTIME_SEC:
         print(f"最大経過時間（{MAX_RUNTIME_SEC}秒）に到達したため巡回を終了します")
         return True
     if checked_count >= HARD_MAX_ITEMS:
         print(f"絶対調査上限（{HARD_MAX_ITEMS}件）に到達したため巡回を終了します")
         return True
-    if elapsed >= MIN_RUNTIME_SEC and found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
+    if found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
         print(f"最低10分（{MIN_RUNTIME_SEC}秒）調査完了＆5,000円以上確保のため巡回を終了します")
         return True
     return False
@@ -879,4 +882,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()  
+    main()
