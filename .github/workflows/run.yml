@@ -1,23 +1,56 @@
-name: Auto Trefac Check
+name: Trefac Arbitrage Scraper
 
 on:
   schedule:
-    - cron: '0 * * * *'
+    # UTC 01:00 = 日本時間 10:00（必要に応じてCronは調整してください）
+    - cron: "0 1 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  run:
+  run-scraper:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Install dependencies
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
         run: |
+          python -m pip install --upgrade pip
           pip install requests beautifulsoup4 playwright
-          playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium
+        run: |
+          python -m playwright install --with-deps chromium
+
+      - name: Restore notified URLs cache
+        id: cache-notified
+        uses: actions/cache@v4
+        with:
+          path: notified_urls.json
+          key: trefac-notified-urls-${{ github.run_id }}
+          restore-keys: |
+            trefac-notified-urls-
+
       - name: Run scraper
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python scraper.py
+        run: |
+          python scraper.py
+
+      - name: Save notified URLs cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: notified_urls.json
+          key: trefac-notified-urls-${{ github.run_id }}
