@@ -43,17 +43,26 @@ def main():
         if checked_count >= MAX_ITEMS_PER_RUN:
             break
 
-        text = " ".join(item.get_text().split())
-        price_match = re.search(r'([\d,]+)円', text)
+        href = item.get("href", "")
+        full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+        if not href or full_url in seen_urls:
+            continue
+
+        # aタグ自身と、親要素のテキストを両方チェック
+        own_text = " ".join(item.get_text().split())
+        parent_text = " ".join(item.parent.get_text().split()) if item.parent else ""
+        combined_text = parent_text if "円" in parent_text else own_text
+
+        price_match = re.search(r'([\d,]+)円', combined_text)
         if not price_match:
+            print(f"[SKIP 価格なし] {full_url} | text={own_text[:30]}")
             continue
 
         buy_price = int(price_match.group(1).replace(",", ""))
-        title = text.split(price_match.group(0))[0].strip()[:40]
-        href = item.get("href", "")
-        full_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+        title = (own_text or combined_text.split(price_match.group(0))[0]).strip()[:40]
 
-        if not title or buy_price < 500 or full_url in seen_urls:
+        if not title or buy_price < 500:
+            print(f"[SKIP 条件外] {full_url} | price={buy_price} | title={title}")
             continue
 
         seen_urls.add(full_url)
@@ -62,7 +71,6 @@ def main():
         market_price = get_mercari_median_price(title)
         profit = int(market_price * 0.9 - buy_price - SHIPPING) if market_price > 0 else None
 
-        # 調べた全件のリンクと結果をログに出力
         print(f"[{checked_count}] {title} | 仕入:{buy_price}円 | 相場:{market_price}円 | 利益:{profit}円 | {full_url}")
 
         if profit is not None and profit >= MIN_PROFIT:
