@@ -37,6 +37,8 @@ def main():
     seen_urls = set()
     checked_count = 0
 
+    print(f"取得リンク総数: {len(items)}件 / 最大調査数: {MAX_ITEMS_PER_RUN}件")
+
     for item in items:
         if checked_count >= MAX_ITEMS_PER_RUN:
             break
@@ -58,12 +60,15 @@ def main():
         checked_count += 1
 
         market_price = get_mercari_median_price(title)
-        if market_price > 0:
-            profit = int(market_price * 0.9 - buy_price - SHIPPING)
-            if profit >= MIN_PROFIT:
-                hits.append(
-                    f"**{title}**\n仕入: {buy_price:,}円 / メルカリ相場目安: {market_price:,}円\n**見込み利益: +{profit:,}円**\n{full_url}"
-                )
+        profit = int(market_price * 0.9 - buy_price - SHIPPING) if market_price > 0 else None
+
+        # 調べた全件のリンクと結果をログに出力
+        print(f"[{checked_count}] {title} | 仕入:{buy_price}円 | 相場:{market_price}円 | 利益:{profit}円 | {full_url}")
+
+        if profit is not None and profit >= MIN_PROFIT:
+            hits.append(
+                f"**{title}**\n仕入: {buy_price:,}円 / メルカリ相場目安: {market_price:,}円\n**見込み利益: +{profit:,}円**\n{full_url}"
+            )
         time.sleep(1.2)
 
     if hits and WEBHOOK_URL.startswith("http"):
