@@ -11,7 +11,7 @@ BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
 
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 30      # Playwright併用時はまず30件程度でテスト推奨
+MAX_ITEMS_PER_RUN = 30      # 1回の実行で相場調査する最大件数
 MAX_PAGES = 15              # 最大何ページ目まで巡回するか
 SLEEP_SEC = 0.6             # リクエスト間の待機秒数
 
@@ -23,6 +23,12 @@ HEADERS = {
     "Accept-Language": "ja-JP,ja;q=0.9,en;q=0.8",
 }
 
+MERCARI_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+
 
 def build_page_url(base_url, page_num):
     if page_num <= 1:
@@ -32,6 +38,17 @@ def build_page_url(base_url, page_num):
     query["page"] = [str(page_num)]
     new_query = urllib.parse.urlencode(query, doseq=True)
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
+
+
+def clean_search_keyword(title):
+    kw = title
+    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
+    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
+    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
+    kw = re.sub(r'[¥￥]', ' ', kw)
+    kw = re.sub(r'\s+', ' ', kw).strip()
+    return kw[:35]
 
 
 def build_mercari_search_url(keyword):
@@ -72,23 +89,43 @@ def extract_prices_from_html(html_text):
 
 def extract_mercari_prices_from_page(page):
     prices = []
-    # 遅延読み込みを促すため少しスクロールしてからカード内テキストを抽出
     try:
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.4)")
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=6000)
+    except Exception:
+        pass
+
+    try:
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.5)")
         page.wait_for_timeout(1200)
     except Exception:
         pass
 
-    texts = page.evaluate("""() => {
-        const cards = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
-        return cards.slice(0, 60).map(el => el.innerText || '');
+    blocks = page.evaluate("""() => {
+        const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
+        if (els.length > 0) {
+            return els.slice(0, 80).map(el => el.innerText || '');
+        }
+        return [];
     }""")
 
-    for block in texts:
+    for block in blocks:
         for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', block):
             val = int(m.replace(",", ""))
-            if 500 <= val <= 300000:
+            if 800 <= val <= 250000:
                 prices.append(val)
+
+    # 商品カードが0件でも描画済み本文に売切れ一覧が出ている場合のみ補助抽出
+    if not prices:
+        body_text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+        if "売り切れ" in body_text or "SOLD" in body_text.upper():
+            for m in re.findall(r'(?:¥|￥)\s*([\d,]{3,7})', body_text):
+                val = int(m.replace(",", ""))
+                if 800 <= val <= 250000:
+                    prices.append(val)
+
+    # 共通UIの固定値（例: 3000円が3件だけ出る等）を弾く簡易ガード
+    if len(prices) <= 3 and len(set(prices)) == 1:
+        return []
 
     return prices
 
@@ -104,17 +141,6 @@ def calc_trimmed_median(prices):
         if trimmed:
             prices = trimmed
     return prices[len(prices) // 2]
-
-
-def clean_search_keyword(title):
-    kw = title
-    kw = re.sub(r'\b(?:SALE|NEW)\b', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'(?:レディース|メンズ|キッズ|ユニセックス)', ' ', kw)
-    kw = re.sub(r'サイズ\s*[:：]\s*(?:SIZE\s*)?[A-Za-z0-9\-/]+', ' ', kw, flags=re.IGNORECASE)
-    kw = re.sub(r'\b(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)\b', ' ', kw)
-    kw = re.sub(r'[¥￥]', ' ', kw)
-    kw = re.sub(r'\s+', ' ', kw).strip()
-    return kw[:35]
 
 
 def get_yahoo_fleamarket_sold_price(keyword):
@@ -142,9 +168,9 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=18000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(3000)
+        mercari_page.wait_for_timeout(1500)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -178,10 +204,17 @@ def main():
     )
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         context = browser.new_context(
-            user_agent=HEADERS["User-Agent"],
+            user_agent=MERCARI_UA,
+            viewport={"width": 1280, "height": 800},
             locale="ja-JP",
+        )
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
         mercari_page = context.new_page()
 
@@ -271,17 +304,18 @@ def main():
                     )
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-                        links_lines = [f"・トレファク: {full_url}"]
-                        if mercari_url:
-                            links_lines.append(f"・メルカリ(売切): {mercari_url}")
-                        if yahoo_url:
-                            links_lines.append(f"・Yahoo!フリマ: {yahoo_url}")
+                        link_lines = [
+                            f"・トレファク: {full_url}",
+                            f"・Yahoo!フリマ: {yahoo_url}" if yahoo_url else "",
+                            f"・メルカリ(売切): {mercari_url}" if mercari_url else "",
+                        ]
+                        link_text = "\n".join([line for line in link_lines if line])
 
                         hits.append(
                             f"**{title}**\n"
                             f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
-                            f"メルカリ売切相場: {mercari_sold:,}円 / Yahoo!フリマ相場: {yahoo_sold:,}円\n"
-                            + "\n".join(links_lines)
+                            f"Yahoo!フリマ相場: {yahoo_sold:,}円 / メルカリ売切相場: {mercari_sold:,}円\n"
+                            f"{link_text}"
                         )
 
                 if new_items_in_page == 0:
