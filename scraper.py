@@ -13,10 +13,10 @@ NOTIFIED_CACHE_FILE = "notified_urls.json"
 
 MAX_BUY_PRICE = 10000       # トレファク仕入値 10,000円以下のみ調査
 MIN_PRICE_DIFF = 2000       # フリマ相場がトレファクより2,000円以上高い場合に通知
-MAX_ITEMS_PER_RUN = 30      # 1回の実行で相場調査する最大件数
-MAX_PAGES = 15              # 最大何ページ目まで巡回するか
-SLEEP_SEC = 0.6             # リクエスト間の待機秒数
-MAX_NOTIFY_ITEMS = 8        # 1回の実行でDiscordに載せる最大候補数
+MAX_ITEMS_PER_RUN = 60      # 1回の実行で相場調査する最大件数
+MAX_PAGES = 25              # 最大何ページ目まで巡回するか
+SLEEP_SEC = 0.45            # リクエスト間の待機秒数
+MAX_NOTIFY_ITEMS = 10       # 1回の実行でDiscordに載せる最大候補数
 
 HEADERS = {
     "User-Agent": (
@@ -47,7 +47,9 @@ NOISE_WORDS = {
     "sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ",
     "ユニセックス", "アイテム詳細", "トップ", "ブランド", "カラー",
     "状態", "美品", "中古", "送料無料", "即購入", "人気", "定番",
-    "タグ表記", "税込", "税抜", "円", "cm", "号"
+    "タグ表記", "税込", "税抜", "円", "cm", "号", "ブラック", "ホワイト",
+    "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
+    "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー"
 }
 
 
@@ -66,7 +68,7 @@ def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
 
 def save_notified_urls(url_set, filepath=NOTIFIED_CACHE_FILE):
     try:
-        trimmed = sorted(url_set)[-2000:]
+        trimmed = sorted(url_set)[-2500:]
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(trimmed, f, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -118,23 +120,45 @@ def tokenize_clean(text):
 
 
 def extract_model_tokens(source_title, detail_text=""):
-    title_tokens = set(tokenize_clean(source_title))
+    title_tokens = tokenize_clean(source_title)
+    base_set = set(title_tokens)
     detail_tokens = tokenize_clean(detail_text)
 
     model_tokens = []
     for t in detail_tokens:
-        if t not in title_tokens and t not in model_tokens:
+        if t not in base_set and t not in model_tokens:
             model_tokens.append(t)
 
-    if not model_tokens:
-        all_t = tokenize_clean(f"{source_title} {detail_text}")
-        model_tokens = all_t[1:] if len(all_t) > 1 else all_t
+    if not model_tokens and len(title_tokens) > 1:
+        model_tokens = title_tokens[1:]
 
-    return list(title_tokens), model_tokens
+    return title_tokens, model_tokens
+
+
+def build_model_aware_keyword(base_title, detail_hint=""):
+    """ベース検索語にモデル名・型番・特徴語を1〜2語だけ足した検索語を作る"""
+    base_kw = clean_search_keyword(base_title)
+    _, model_tokens = extract_model_tokens(base_title, detail_hint)
+    if not base_kw or not model_tokens:
+        return base_kw
+
+    extra = []
+    base_low = base_kw.lower()
+    for tok in model_tokens:
+        if tok.lower() not in base_low:
+            extra.append(tok)
+        if len(extra) >= 2:
+            break
+
+    if not extra:
+        return base_kw
+
+    combined = f"{base_kw} {' '.join(extra)}".strip()
+    return combined[:45]
 
 
 def build_mercari_search_url(keyword):
-    q = clean_search_keyword(keyword)
+    q = (keyword or "").strip()
     if not q:
         return ""
     encoded = urllib.parse.quote(q)
@@ -142,7 +166,7 @@ def build_mercari_search_url(keyword):
 
 
 def build_yahoo_fleamarket_search_url(keyword):
-    q = clean_search_keyword(keyword)
+    q = (keyword or "").strip()
     if not q:
         return ""
     encoded = urllib.parse.quote(q)
@@ -178,9 +202,9 @@ def fetch_trefac_detail_info(item_element, item_page_url):
                         if src:
                             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
-            for el in soup.select(".breadcrumb, .pankuzu, h1, h2, .item_name, .goods_name, .detail_title, .item_info"):
+            for el in soup.select(".breadcrumb, .pankuzu, h1, h2, .item_name, .goods_name, .detail_title, .item_info, .item_spec"):
                 txt = " ".join(el.get_text(" ").split())
-                if 2 <= len(txt) <= 120 and txt not in hints:
+                if 2 <= len(txt) <= 140 and txt not in hints:
                     hints.append(txt)
 
             page_text = " ".join(soup.get_text(" ").split())
@@ -190,13 +214,13 @@ def fetch_trefac_detail_info(item_element, item_page_url):
                         hints.append(w)
 
             model_codes = re.findall(r'\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b', page_text)
-            for code in model_codes[:8]:
+            for code in model_codes[:10]:
                 if code not in hints:
                     hints.append(code)
     except Exception:
         pass
 
-    return image_url, " ".join(hints[:12])
+    return image_url, " ".join(hints[:14])
 
 
 def extract_yahoo_items_from_html(html_text):
@@ -243,6 +267,47 @@ def extract_yahoo_items_from_html(html_text):
     return items, fallback_prices
 
 
+def calc_trimmed_median(prices):
+    if not prices:
+        return 0
+    prices = sorted(prices)
+    n = len(prices)
+    if n >= 10:
+        cut = max(1, int(n * 0.2))
+        trimmed = prices[cut:n - cut]
+        if trimmed:
+            prices = trimmed
+    return prices[len(prices) // 2]
+
+
+def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detail_hint=""):
+    """モデル語一致・同カテゴリを優先した相場（中央値）と理由ラベルを返す"""
+    if not yahoo_items:
+        return calc_trimmed_median(fallback_prices), "全体相場"
+
+    _, model_tokens = extract_model_tokens(source_title, detail_hint)
+    source_cat = detect_category_group(f"{source_title} {detail_hint}")
+
+    model_matched_prices = []
+    same_cat_prices = []
+    all_prices = [p for p, _, _ in yahoo_items]
+
+    for price, _, text_lower in yahoo_items:
+        if model_tokens and any(t in text_lower for t in model_tokens):
+            model_matched_prices.append(price)
+        cand_cat = detect_category_group(text_lower)
+        if source_cat and cand_cat == source_cat:
+            same_cat_prices.append(price)
+
+    if len(model_matched_prices) >= 3:
+        return calc_trimmed_median(model_matched_prices), f"モデル一致({len(model_matched_prices)}件)"
+    if len(same_cat_prices) >= 3:
+        return calc_trimmed_median(same_cat_prices), f"同カテゴリ({len(same_cat_prices)}件)"
+    if model_matched_prices:
+        return calc_trimmed_median(model_matched_prices), f"モデル一致少({len(model_matched_prices)}件)"
+    return calc_trimmed_median(all_prices), "全体相場"
+
+
 def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, detail_hint=""):
     if not yahoo_items or target_median <= 0:
         return ""
@@ -256,35 +321,44 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
         matched_base = [t for t in base_tokens if t in text_lower]
         cand_cat = detect_category_group(text_lower)
 
-        cat_penalty = 100 if (source_cat and cand_cat and source_cat != cand_cat) else 0
-        model_score = -50 * len(matched_model) - 5 * len(matched_base)
+        cat_penalty = 200 if (source_cat and cand_cat and source_cat != cand_cat) else 0
+        model_ratio = (len(matched_model) / len(model_tokens)) if model_tokens else 0.0
+        no_model_penalty = 80 if (model_tokens and not matched_model) else 0
+
+        score = (
+            cat_penalty
+            + no_model_penalty
+            - (120 * len(matched_model))
+            - (40 * model_ratio)
+            - (8 * len(matched_base))
+        )
         price_diff = abs(price - target_median)
 
         scored.append((
-            cat_penalty,
-            model_score,
+            score,
             price_diff,
             price,
             url,
             matched_model,
             matched_base,
             cand_cat,
+            cat_penalty > 0,
         ))
 
-    best_cat_pen, _, _, best_price, best_url, best_model, best_base, best_cat = min(
-        scored, key=lambda x: (x[0], x[1], x[2])
+    _, _, best_price, best_url, best_model, best_base, best_cat, is_diff_cat = min(
+        scored, key=lambda x: (x[0], x[1])
     )
 
     notes = []
     if best_model:
         notes.append(f"モデル一致:{','.join(best_model[:4])}")
     elif best_base:
-        notes.append(f"基本一致:{','.join(best_base[:3])}（同一モデル未確認）")
+        notes.append(f"モデル語一致なし（{','.join(best_base[:2])}のみ・別モデル注意）")
     else:
-        notes.append("同一モデル未確認・価格近接")
+        notes.append("モデル語一致なし・別モデル注意")
 
-    if best_cat_pen > 0:
-        notes.append(f"別カテゴリ注意({source_cat} vs {best_cat})")
+    if is_diff_cat:
+        notes.append(f"別カテゴリ({source_cat} vs {best_cat})")
 
     return f"{best_url} （{best_price:,}円 / {' / '.join(notes)}）"
 
@@ -313,38 +387,50 @@ def extract_mercari_prices_from_page(page):
     return prices
 
 
-def calc_trimmed_median(prices):
-    if not prices:
-        return 0
-    prices = sorted(prices)
-    n = len(prices)
-    if n >= 10:
-        cut = max(1, int(n * 0.2))
-        trimmed = prices[cut:n - cut]
-        if trimmed:
-            prices = trimmed
-    return prices[len(prices) // 2]
-
-
-def get_yahoo_fleamarket_data(keyword, source_title, detail_hint=""):
+def fetch_yahoo_raw(keyword):
     url = build_yahoo_fleamarket_search_url(keyword)
     if not url:
-        print("   -> yahoo_fleamarket(sold) status=skip, hits=0, trimmed_med=0")
-        return 0, "", []
+        return 0, [], []
+    res = requests.get(url, headers=HEADERS, timeout=12)
+    if res.status_code != 200:
+        return res.status_code, [], []
+    yahoo_items, fallback_prices = extract_yahoo_items_from_html(res.text)
+    return res.status_code, yahoo_items, fallback_prices
+
+
+def get_yahoo_fleamarket_data(base_title, detail_hint=""):
+    base_kw = clean_search_keyword(base_title)
+    model_kw = build_model_aware_keyword(base_title, detail_hint)
+
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
-        if res.status_code != 200:
-            print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits=0, trimmed_med=0")
-            return 0, "", []
-        yahoo_items, fallback_prices = extract_yahoo_items_from_html(res.text)
-        prices = [p for p, _, _ in yahoo_items] if yahoo_items else fallback_prices
-        med = calc_trimmed_median(prices)
-        best_info = find_best_matching_yahoo_item(yahoo_items, med, source_title, detail_hint)
-        print(f"   -> yahoo_fleamarket(sold) status={res.status_code}, hits={len(prices)}, trimmed_med={med}")
-        return med, best_info, yahoo_items
+        used_kw = model_kw or base_kw
+        status, yahoo_items, fallback_prices = fetch_yahoo_raw(used_kw)
+
+        # モデル語付き検索でヒットが少なすぎる場合はベース語にフォールバック
+        if status == 200 and len(yahoo_items) < 3 and model_kw and model_kw != base_kw:
+            time.sleep(SLEEP_SEC)
+            b_status, b_items, b_fallback = fetch_yahoo_raw(base_kw)
+            if b_status == 200 and len(b_items) > len(yahoo_items):
+                used_kw = base_kw
+                status, yahoo_items, fallback_prices = b_status, b_items, b_fallback
+
+        if status != 200:
+            print(f"   -> yahoo_fleamarket(sold) status={status}, hits=0, trimmed_med=0")
+            return 0, "", [], used_kw
+
+        med, basis_label = calc_model_priority_median(
+            yahoo_items, fallback_prices, base_title, detail_hint
+        )
+        best_info = find_best_matching_yahoo_item(yahoo_items, med, base_title, detail_hint)
+        total_hits = len(yahoo_items) if yahoo_items else len(fallback_prices)
+        print(
+            f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, "
+            f"hits={total_hits}, trimmed_med={med} [{basis_label}]"
+        )
+        return med, best_info, yahoo_items, used_kw
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
-        return 0, "", []
+        return 0, "", [], base_kw
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
@@ -509,14 +595,23 @@ def main():
 
                     checked_count += 1
 
-                    used_kw = clean_search_keyword(title)
-                    mercari_url = build_mercari_search_url(title)
-                    yahoo_search_url = build_yahoo_fleamarket_search_url(title)
+                    image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
+                    model_kw = build_model_aware_keyword(title, detail_hint)
+                    base_kw = clean_search_keyword(title)
 
-                    mercari_sold = get_mercari_sold_price_playwright(mercari_page, title)
+                    mercari_sold = get_mercari_sold_price_playwright(mercari_page, model_kw or base_kw)
+                    if mercari_sold == 0 and model_kw and model_kw != base_kw:
+                        time.sleep(SLEEP_SEC)
+                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, base_kw)
+
                     time.sleep(SLEEP_SEC)
-                    yahoo_sold, yahoo_best_info, yahoo_items = get_yahoo_fleamarket_data(title, title)
+                    yahoo_sold, yahoo_best_info, yahoo_items, used_yahoo_kw = get_yahoo_fleamarket_data(
+                        title, detail_hint
+                    )
                     time.sleep(SLEEP_SEC)
+
+                    yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
+                    mercari_url = build_mercari_search_url(model_kw or base_kw)
 
                     valid_prices = []
                     if mercari_sold > 0:
@@ -531,13 +626,12 @@ def main():
                         ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
 
                     print(
-                        f"[{checked_count}] {title} (kw='{used_kw}') | トレファク:{buy_price}円 | "
+                        f"[{checked_count}] {title} (kw='{used_yahoo_kw}') | トレファク:{buy_price}円 | "
                         f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
                         f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
                     )
 
                     if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-                        image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
                         if detail_hint and yahoo_items:
                             yahoo_best_info = find_best_matching_yahoo_item(
                                 yahoo_items, yahoo_sold, title, detail_hint
@@ -553,7 +647,7 @@ def main():
                         link_text = "\n".join([line for line in link_lines if line])
 
                         hits.append(
-                            f"**{title}**（検索語: `{used_kw}`）\n"
+                            f"**{title}**（検索語: `{used_yahoo_kw}`）\n"
                             f"トレファク: {buy_price:,}円（{ref_source}より **{trefac_cheaper_by:,}円安い**）\n"
                             f"Yahoo!フリマ相場: {yahoo_sold:,}円 / メルカリ売切相場: {mercari_sold:,}円\n"
                             f"{link_text}"
