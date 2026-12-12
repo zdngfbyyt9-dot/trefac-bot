@@ -15,13 +15,14 @@ CHECKED_PAGES_FILE = "checked_pages.json"
 
 MAX_BUY_PRICE = 10000          # トレファク仕入値 10,000円以下のみ調査
 TARGET_PROFIT_DIFF = 5000      # 最低1件見つかるまで探し続ける目標差額（5,000円以上）
-MIN_PRICE_DIFF = 2000          # 5,000円以上が見つかった際、一緒に通知する最低差額（2,000円以上）
-INITIAL_MAX_ITEMS = 60         # 最初の目標調査件数
-HARD_MAX_ITEMS = 240           # 1回の実行で調査する絶対上限件数（粘り探し用）
-TOTAL_PAGE_POOL = 80           # ランダム巡回するページ番号の上限（1〜80ページ）
-MAX_PAGES_PER_RUN = 30         # 1回の実行で巡回する最大ページ数
-MAX_RUNTIME_SEC = 540          # 経過時間上限（9分＝540秒で安全に終了）
-SLEEP_SEC = 0.35               # リクエスト間の待機秒数
+MIN_PRICE_DIFF = 2000          # 通常通知する最低差額（2,000円以上）
+ALWAYS_NOTIFY_BEST_FALLBACK = True  # 5,000円以上が0件でも、最大差額の候補を1件は通知する
+INITIAL_MAX_ITEMS = 80         # 最初の目標調査件数
+HARD_MAX_ITEMS = 500           # 5,000円以上が見つかるまで粘る絶対上限件数
+TOTAL_PAGE_POOL = 150          # ランダム巡回するページ番号の上限（1〜150ページ）
+MAX_PAGES_PER_RUN = 60         # 1回の実行で巡回する最大ページ数
+MAX_RUNTIME_SEC = 720          # 経過時間上限（12分＝720秒で安全に終了）
+SLEEP_SEC = 0.25               # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 10          # 1回の実行でDiscordに載せる最大候補数
 REQUIRE_MODEL_MATCH = False    # Trueにすると「モデル語一致0件」の候補を通知しない
 SKIP_DIFF_CATEGORY = True      # Trueにすると「別カテゴリ」の候補を通知しない
@@ -90,7 +91,7 @@ def load_notified_urls(filepath=NOTIFIED_CACHE_FILE):
 
 def save_notified_urls(url_set, filepath=NOTIFIED_CACHE_FILE):
     try:
-        trimmed = sorted(url_set)[-3000:]
+        trimmed = sorted(url_set)[-4000:]
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(trimmed, f, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -120,20 +121,20 @@ def save_checked_pages(page_set, filepath=CHECKED_PAGES_FILE):
 
 
 def plan_pages_to_visit(checked_pages):
-    all_pages = list(range(1, TOTAL_PAGE_POOL + 1))
-    unchecked = [p for p in all_pages if p not in checked_pages]
+    """
+    1ページ目（新着）は毎回必ず先頭に入れ、
+    2ページ目以降は未調査ページからランダムに選んで巡回する
+    """
+    other_pages = list(range(2, TOTAL_PAGE_POOL + 1))
+    unchecked = [p for p in other_pages if p not in checked_pages]
 
     if not unchecked:
-        print("全ページ巡回完了のため、調査済ページ履歴をリセットして1周目から再開します")
+        print("2ページ目以降を全巡回したため、調査済ページ履歴をリセットして再巡回します")
         checked_pages.clear()
-        unchecked = all_pages
-
-    ordered = []
-    if 1 in unchecked:
-        ordered.append(1)
-        unchecked.remove(1)
+        unchecked = other_pages
 
     random.shuffle(unchecked)
+    ordered = [1]
     for p in unchecked:
         if len(ordered) >= MAX_PAGES_PER_RUN:
             break
@@ -353,6 +354,15 @@ def calc_trimmed_median(prices):
     return prices[len(prices) // 2]
 
 
+def calc_upper_band_price(prices):
+    """上位側（約75パーセンタイル）の相場目安を返す"""
+    if not prices:
+        return 0
+    s = sorted(prices)
+    idx = min(len(s) - 1, max(0, int(len(s) * 0.75)))
+    return s[idx]
+
+
 def calc_model_priority_median(yahoo_items, fallback_prices, source_title, detail_hint=""):
     if not yahoo_items:
         return calc_trimmed_median(fallback_prices), "全体相場"
@@ -438,7 +448,7 @@ def find_best_matching_yahoo_item(yahoo_items, target_median, source_title, deta
 def extract_mercari_prices_from_page(page):
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=5000)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=4000)
     except Exception:
         pass
 
@@ -487,23 +497,26 @@ def get_yahoo_fleamarket_data(base_title, detail_hint=""):
 
         if status != 200:
             print(f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, hits=0, trimmed_med=0")
-            return 0, "", False, False, [], used_kw
+            return 0, 0, "", False, False, [], used_kw
 
         med, basis_label = calc_model_priority_median(
             yahoo_items, fallback_prices, base_title, detail_hint
         )
+        all_prices = [p for p, _, _ in yahoo_items] if yahoo_items else fallback_prices
+        upper_price = calc_upper_band_price(all_prices)
+
         best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
             yahoo_items, med, base_title, detail_hint
         )
         total_hits = len(yahoo_items) if yahoo_items else len(fallback_prices)
         print(
             f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, "
-            f"hits={total_hits}, trimmed_med={med} [{basis_label}]"
+            f"hits={total_hits}, trimmed_med={med}, upper75={upper_price} [{basis_label}]"
         )
-        return med, best_info, has_model_match, is_diff_cat, yahoo_items, used_kw
+        return med, upper_price, best_info, has_model_match, is_diff_cat, yahoo_items, used_kw
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
-        return 0, "", False, False, [], base_kw
+        return 0, 0, "", False, False, [], base_kw
 
 
 def get_mercari_sold_price_playwright(mercari_page, keyword):
@@ -514,7 +527,7 @@ def get_mercari_sold_price_playwright(mercari_page, keyword):
     try:
         resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=15000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(1000)
+        mercari_page.wait_for_timeout(900)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -554,6 +567,7 @@ def format_discord_card(
     image_url,
     has_model_match,
     is_diff_cat,
+    is_fallback_best=False,
 ):
     if has_model_match and not is_diff_cat:
         badge = "🟢 モデル語一致あり"
@@ -562,10 +576,15 @@ def format_discord_card(
     else:
         badge = "🟡 モデル語一致なし（要目視）"
 
-    big_tag = "🔥 **5,000円以上差額！**" if trefac_cheaper_by >= TARGET_PROFIT_DIFF else ""
+    if trefac_cheaper_by >= TARGET_PROFIT_DIFF:
+        tag = "🔥 **5,000円以上差額！**"
+    elif is_fallback_best:
+        tag = "📌 **5,000円未満だが今回最大差額**"
+    else:
+        tag = ""
 
     lines = [
-        f"**{title}**  {badge} {big_tag}".strip(),
+        f"**{title}**  {badge} {tag}".strip(),
         f"💰 トレファク **{buy_price:,}円** → 相場より **+{trefac_cheaper_by:,}円**（基準: {ref_source}）",
         f"📊 相場目安: Yahoo **{yahoo_sold:,}円** / メルカリ **{mercari_sold:,}円**（語: `{used_kw}`）",
         f"🔗 トレファク: {full_url}",
@@ -584,13 +603,13 @@ def format_discord_card(
 
 def send_discord_hits(hits):
     if not hits:
-        print("Discord通知: 新規対象候補0件のため送信スキップ")
+        print("Discord通知: 通知対象候補0件のため送信スキップ")
         return
     if not WEBHOOK_URL or not WEBHOOK_URL.startswith("http"):
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    header = "🚨 **トレファク仕入候補（差額5,000円以上優先探索）**\n\n"
+    header = "🚨 **トレファク仕入候補（5,000円以上優先探索）**\n\n"
     chunks = []
     current = header
 
@@ -622,14 +641,15 @@ def main():
     visit_pages = plan_pages_to_visit(checked_pages)
 
     print(f"通知済み履歴読み込み: {len(notified_urls)}件 / 調査済ページ: {len(checked_pages)}ページ")
-    print(f"今回の巡回ページ順（新着優先＋未調査ランダム）: {visit_pages}")
+    print(f"今回の巡回ページ順（1ページ目固定＋未調査ランダム）: {visit_pages}")
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"目標差額: {TARGET_PROFIT_DIFF:,}円以上が1件出るまで粘り探索 "
-        f"（初期目安={INITIAL_MAX_ITEMS}件 / 絶対上限={HARD_MAX_ITEMS}件 / 時間上限={MAX_RUNTIME_SEC}秒）"
+        f"（初期目安={INITIAL_MAX_ITEMS}件 / 粘り上限={HARD_MAX_ITEMS}件 / 時間上限={MAX_RUNTIME_SEC}秒）"
     )
 
     hits = []
+    best_overall_candidate = None  # (diff, card_tuple)
     found_5000_plus = False
     newly_notified_urls = set()
     newly_checked_pages = set()
@@ -662,7 +682,7 @@ def main():
                     print(f"時間上限（{MAX_RUNTIME_SEC}秒）に到達したため巡回を終了します")
                     break
 
-                # すでに5,000円以上が見つかっていて、初期調査数以上調べ終わったら終了
+                # 5,000円以上を1件以上見つけており、初期調査件数を超えたら終了
                 if found_5000_plus and checked_count >= INITIAL_MAX_ITEMS:
                     print("5,000円以上の候補を1件以上確保できたため巡回を完了します")
                     break
@@ -684,13 +704,18 @@ def main():
 
                 soup = BeautifulSoup(res.text, "html.parser")
                 items = soup.select("a[href*='/store/']")
-                print(f"[page {page}] status={res.status_code}, リンク数={len(items)}件 (経過:{int(elapsed)}s)")
+                print(
+                    f"[page {page}] status={res.status_code}, リンク数={len(items)}件 "
+                    f"(経過:{int(elapsed)}s / 5000円以上:{found_5000_plus})"
+                )
 
                 if not items:
-                    newly_checked_pages.add(page)
+                    if page != 1:
+                        newly_checked_pages.add(page)
                     continue
 
-                newly_checked_pages.add(page)
+                if page != 1:
+                    newly_checked_pages.add(page)
 
                 for item in items:
                     elapsed = time.monotonic() - start_time
@@ -746,6 +771,7 @@ def main():
                     time.sleep(SLEEP_SEC)
                     (
                         yahoo_sold,
+                        yahoo_upper75,
                         yahoo_best_info,
                         has_model_match,
                         is_diff_cat,
@@ -757,66 +783,88 @@ def main():
                     yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
                     mercari_url = build_mercari_search_url(model_kw or base_kw)
 
-                    valid_prices = []
+                    # 中央値基準と上位75%基準の両方で差額を確認（5,000円以上を逃さないため）
+                    med_candidates = []
                     if mercari_sold > 0:
-                        valid_prices.append(("メルカリ(売切)", mercari_sold))
+                        med_candidates.append(("メルカリ(売切)", mercari_sold))
                     if yahoo_sold > 0:
-                        valid_prices.append(("Yahoo!フリマ(売切)", yahoo_sold))
+                        med_candidates.append(("Yahoo!フリマ(売切)", yahoo_sold))
 
-                    if valid_prices:
-                        ref_source, ref_price = max(valid_prices, key=lambda x: x[1])
+                    ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
+                    if med_candidates:
+                        ref_source, ref_price = max(med_candidates, key=lambda x: x[1])
                         trefac_cheaper_by = ref_price - buy_price
-                    else:
-                        ref_source, ref_price, trefac_cheaper_by = ("なし", 0, None)
+
+                    # 中央値で5,000円に届かなくても、Yahoo上位75%で5,000円以上ならそちらも評価
+                    if (trefac_cheaper_by is None or trefac_cheaper_by < TARGET_PROFIT_DIFF) and yahoo_upper75 > 0:
+                        upper_diff = yahoo_upper75 - buy_price
+                        if upper_diff >= TARGET_PROFIT_DIFF and (
+                            trefac_cheaper_by is None or upper_diff > trefac_cheaper_by
+                        ):
+                            ref_source = "Yahoo!フリマ(上位75%)"
+                            ref_price = yahoo_upper75
+                            trefac_cheaper_by = upper_diff
 
                     print(
                         f"[{checked_count}] (p.{page}) {title} (kw='{used_yahoo_kw}') | トレファク:{buy_price}円 | "
-                        f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 | "
+                        f"メルカリ売切:{mercari_sold}円 | Yahoo売切:{yahoo_sold}円 (75%:{yahoo_upper75}円) | "
                         f"基準:{ref_source}({ref_price}円) | トレファク安さ:{trefac_cheaper_by}円 | {full_url}"
                     )
 
-                    if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
-                        if detail_hint and yahoo_items:
-                            yahoo_best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
-                                yahoo_items, yahoo_sold, title, detail_hint
-                            )
-
-                        if SKIP_DIFF_CATEGORY and is_diff_cat:
-                            filtered_model_count += 1
-                            print(f"   -> 別カテゴリのため通知スキップ: {title}")
-                            continue
-
-                        if REQUIRE_MODEL_MATCH and not has_model_match:
-                            filtered_model_count += 1
-                            print(f"   -> モデル語一致0件のため通知スキップ: {title}")
-                            continue
-
-                        if trefac_cheaper_by >= TARGET_PROFIT_DIFF:
-                            found_5000_plus = True
-                            print(f"   -> ★ 5,000円以上差額の候補を発見！ (+{trefac_cheaper_by:,}円)")
-
-                        card = format_discord_card(
-                            title=title,
-                            used_kw=used_yahoo_kw,
-                            buy_price=buy_price,
-                            ref_source=ref_source,
-                            trefac_cheaper_by=trefac_cheaper_by,
-                            yahoo_sold=yahoo_sold,
-                            mercari_sold=mercari_sold,
-                            full_url=full_url,
-                            yahoo_best_info=yahoo_best_info,
-                            yahoo_search_url=yahoo_search_url,
-                            mercari_url=mercari_url,
-                            image_url=image_url,
-                            has_model_match=has_model_match,
-                            is_diff_cat=is_diff_cat,
+                    if detail_hint and yahoo_items:
+                        yahoo_best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
+                            yahoo_items, yahoo_sold or yahoo_upper75, title, detail_hint
                         )
-                        hits.append(card)
-                        newly_notified_urls.add(full_url)
+
+                    if SKIP_DIFF_CATEGORY and is_diff_cat:
+                        filtered_model_count += 1
+                        continue
+
+                    if REQUIRE_MODEL_MATCH and not has_model_match:
+                        filtered_model_count += 1
+                        continue
+
+                    if trefac_cheaper_by is not None:
+                        card_payload = {
+                            "title": title,
+                            "used_kw": used_yahoo_kw,
+                            "buy_price": buy_price,
+                            "ref_source": ref_source,
+                            "trefac_cheaper_by": trefac_cheaper_by,
+                            "yahoo_sold": yahoo_sold,
+                            "mercari_sold": mercari_sold,
+                            "full_url": full_url,
+                            "yahoo_best_info": yahoo_best_info,
+                            "yahoo_search_url": yahoo_search_url,
+                            "mercari_url": mercari_url,
+                            "image_url": image_url,
+                            "has_model_match": has_model_match,
+                            "is_diff_cat": is_diff_cat,
+                        }
+                        if best_overall_candidate is None or trefac_cheaper_by > best_overall_candidate[0]:
+                            best_overall_candidate = (trefac_cheaper_by, card_payload)
+
+                        if trefac_cheaper_by >= MIN_PRICE_DIFF:
+                            if trefac_cheaper_by >= TARGET_PROFIT_DIFF:
+                                found_5000_plus = True
+                                print(f"   -> ★ 5,000円以上差額の候補を発見！ (+{trefac_cheaper_by:,}円)")
+
+                            card = format_discord_card(**card_payload)
+                            hits.append(card)
+                            newly_notified_urls.add(full_url)
 
                 time.sleep(SLEEP_SEC)
         finally:
             browser.close()
+
+    # 5,000円以上が1件も見つからなかった場合でも、最大差額の候補を1件は通知する救済処理
+    if not found_5000_plus and ALWAYS_NOTIFY_BEST_FALLBACK and best_overall_candidate is not None:
+        best_diff, best_payload = best_overall_candidate
+        if best_payload["full_url"] not in newly_notified_urls and best_diff > 0:
+            fallback_card = format_discord_card(**best_payload, is_fallback_best=True)
+            hits.insert(0, fallback_card)
+            newly_notified_urls.add(best_payload["full_url"])
+            print(f"   -> 5,000円以上は未達のため、今回最大差額（+{best_diff:,}円）の候補を1件通知します")
 
     if newly_checked_pages:
         checked_pages.update(newly_checked_pages)
@@ -826,7 +874,7 @@ def main():
     print(
         f"集計完了({elapsed_total}s): 相場調査={checked_count}件 / 通知済スキップ={already_notified_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 抽出対象外={skipped_parse_count}件 / "
-        f"モデル/カテゴリ除外={filtered_model_count}件 / 新規通知候補={len(hits)}件 / "
+        f"モデル/カテゴリ除外={filtered_model_count}件 / 通知候補={len(hits)}件 / "
         f"5000円以上達成={found_5000_plus}"
     )
 
