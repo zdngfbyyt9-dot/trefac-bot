@@ -28,10 +28,10 @@ MIN_NEW_ITEMS_TO_CHECK = 180        # 新しく調査する商品の目標数（
 MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の目標発見数（10個以上）
 
 INITIAL_MAX_PAGE = 200              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 50               # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 250             # 探索ページ上限の最大値
+PAGE_EXPAND_STEP = 150              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
 MAX_CONSECUTIVE_ZERO_PAGES = 60     # 連続で新規調査0件のページが続いたら打ち切る閾値
-MAX_EMPTY_ROUNDS_RESET = 2          # リセット許容回数
+MAX_EMPTY_ROUNDS_RESET = 3          # リセット許容回数
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（10件以上しっかり送る）
 
@@ -165,11 +165,12 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
         next_max = min(MAX_EXPANDED_PAGE, current_max_page + PAGE_EXPAND_STEP)
         print(f"1〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
         expanded = [p for p in range(current_max_page + 1, next_max + 1) if p not in checked_pages]
-        return expanded, next_max, reset_count
+        if expanded:
+            return expanded, next_max, reset_count
 
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
-        print(f"全ページ巡回済みのため、ページ履歴をリセットして再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
+        print(f"未調査ページがなくなったため、ページ履歴をリセットして1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
         checked_pages.clear()
         fresh = list(range(1, INITIAL_MAX_PAGE + 1))
         return fresh, INITIAL_MAX_PAGE, reset_count
