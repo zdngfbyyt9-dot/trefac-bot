@@ -27,12 +27,17 @@ MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000�
 
 MIN_NEW_ITEMS_TO_CHECK = 100        # 新しく調査する商品の最低数（100個以上）
 MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の最低発見数（10個以上）
-ALWAYS_NOTIFY_BEST_FALLBACK = False # 達成条件を満たすまで終わらないため原則False
 
-TOTAL_PAGE_POOL = 300               # 探すページ番号の上限（必要に応じて増やせる）
-MAX_EMPTY_ROUNDS_RESET = 3          # 未調査ページが尽きたときのリセット許容回数
+INITIAL_MAX_PAGE = 300              # 最初の探索ページ上限
+PAGE_EXPAND_STEP = 200              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 1500            # 探索ページ上限の最大値
+MAX_EMPTY_ROUNDS_RESET = 5          # リセット許容回数
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
-MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数（10個以上見つかった分も送れるように20に設定）
+MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数
+
+# 一致度フィルター設定
+# Trueにすると「ジャンル一致」かつ「ブランド/モデル/商品コード一致」の候補のみ通知対象にする
+STRICT_MATCH_ONLY = True
 
 # ==============================================================================
 # HTTPヘッダ・辞書定義
@@ -100,7 +105,7 @@ def normalize_item_url(url: str) -> str:
     return u
 
 
-def load_url_set(filepath: str, cap: int = 15000) -> set:
+def load_url_set(filepath: str, cap: int = 20000) -> set:
     if not os.path.exists(filepath):
         return set()
     try:
@@ -113,7 +118,7 @@ def load_url_set(filepath: str, cap: int = 15000) -> set:
     return set()
 
 
-def save_url_set(url_set: set, filepath: str, cap: int = 15000) -> None:
+def save_url_set(url_set: set, filepath: str, cap: int = 20000) -> None:
     try:
         cleaned = sorted({normalize_item_url(u) for u in url_set if normalize_item_url(u)})[-cap:]
         with open(filepath, "w", encoding="utf-8") as f:
@@ -144,23 +149,32 @@ def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> Non
         print(f"調査済ページ履歴の保存エラー: {e}")
 
 
-def get_next_unchecked_pages(checked_pages: set, reset_count: int) -> tuple:
-    """見たことあるページは飛ばし、未調査の新しいページだけを返す"""
-    all_pages = list(range(1, TOTAL_PAGE_POOL + 1))
+def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_count: int) -> tuple:
+    """未調査のページを探し、尽きたらページ上限を広げるかリセットする"""
+    all_pages = list(range(1, current_max_page + 1))
     unchecked = [p for p in all_pages if p not in checked_pages]
 
-    if not unchecked:
-        if reset_count < MAX_EMPTY_ROUNDS_RESET:
-            print(f"未調査ページがなくなったため、調査済ページ履歴をリセットして再探索します（{reset_count + 1}/{MAX_EMPTY_ROUNDS_RESET}）")
-            checked_pages.clear()
-            unchecked = all_pages
-            reset_count += 1
-        else:
-            print("リセット上限に達したため、未調査ページ探索を終了します")
-            return [], reset_count
+    if unchecked:
+        random.shuffle(unchecked)
+        return unchecked, current_max_page, reset_count
 
-    random.shuffle(unchecked)
-    return unchecked, reset_count
+    if current_max_page < MAX_EXPANDED_PAGE:
+        next_max = min(MAX_EXPANDED_PAGE, current_max_page + PAGE_EXPAND_STEP)
+        print(f"1〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
+        expanded = [p for p in range(current_max_page + 1, next_max + 1) if p not in checked_pages]
+        random.shuffle(expanded)
+        return expanded, next_max, reset_count
+
+    if reset_count < MAX_EMPTY_ROUNDS_RESET:
+        reset_count += 1
+        print(f"全ページ巡回済みのため、ページ履歴をリセットして再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
+        checked_pages.clear()
+        fresh = list(range(1, current_max_page + 1))
+        random.shuffle(fresh)
+        return fresh, current_max_page, reset_count
+
+    print("探索上限・リセット上限に達したためループを終了します")
+    return [], current_max_page, reset_count
 
 
 def build_page_url(base_url: str, page_num: int) -> str:
@@ -174,7 +188,7 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・カテゴリ判定・キーワード生成
+# テキスト整形・ジャンル/ブランド/モデル/商品コード抽出
 # ==============================================================================
 def clean_search_keyword(title: str) -> str:
     kw = title or ""
@@ -186,7 +200,7 @@ def clean_search_keyword(title: str) -> str:
     kw = re.sub(r"[¥￥:：]", " ", kw)
     kw = re.sub(r"(?:^|\s)\.\d+(?=\s|$)", " ", kw)
     kw = re.sub(r"\s+", " ", kw).strip(" .:-")
-    return kw[:35]
+    return kw[:40]
 
 
 def detect_category_group(text: str) -> str:
@@ -223,30 +237,67 @@ def tokenize_clean(text: str, exclude_category_words: bool = False) -> list:
     return tokens
 
 
-def extract_model_tokens(source_title: str, detail_text: str = "") -> tuple:
+def extract_product_codes(text: str) -> list:
+    """型番・モデルコード・商品コードらしい英数字コードを抽出"""
+    src = text or ""
+    matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,7}[A-Za-z0-9\-]*\b", src)
+    codes = []
+    for m in matches:
+        c = m.strip(" -_").lower()
+        if len(c) >= 3 and not UI_PHRASE_PATTERN.search(c) and c not in codes:
+            codes.append(c)
+    return codes[:6]
+
+
+def extract_brand_and_model(source_title: str, detail_text: str = "") -> tuple:
+    """ブランド語・モデル語・商品コードを整理して返す"""
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
     detail_tokens = tokenize_clean(detail_text, exclude_category_words=True)
+
     meaningful_title = [
         t for t in title_tokens
         if t not in {"sale", "new", "レディース", "メンズ", "キッズ", "ユニセックス"}
     ]
-    combined = meaningful_title + [t for t in detail_tokens if t not in meaningful_title]
-    return title_tokens, combined[:8]
+
+    brand_token = meaningful_title[0] if meaningful_title else ""
+    model_tokens = meaningful_title[1:] if len(meaningful_title) > 1 else []
+    codes = extract_product_codes(f"{source_title} {detail_text}")
+
+    for c in codes:
+        if c not in model_tokens:
+            model_tokens.append(c)
+
+    for dt in detail_tokens:
+        if dt != brand_token and dt not in model_tokens and len(model_tokens) < 8:
+            model_tokens.append(dt)
+
+    return brand_token, model_tokens[:8], codes
 
 
-def build_model_aware_keyword(base_title: str, detail_hint: str = "") -> str:
-    base_kw = clean_search_keyword(base_title)
-    _, model_tokens = extract_model_tokens(base_title, detail_hint)
-    if not base_kw or not model_tokens:
-        return base_kw
+def build_strict_search_keyword(base_title: str, detail_hint: str = "") -> str:
+    """ブランド＋モデル語/商品コード＋カテゴリを組み合わせた検索キーワードを作る"""
+    brand, models, codes = extract_brand_and_model(base_title, detail_hint)
+    cat = detect_category_group(f"{base_title} {detail_hint}")
+    cat_word = CATEGORY_GROUPS[cat][0] if cat and CATEGORY_GROUPS.get(cat) else ""
 
-    base_low = base_kw.lower()
-    for tok in model_tokens:
-        if len(tok) >= 2 and tok.lower() not in base_low and not UI_PHRASE_PATTERN.search(tok):
-            combined = f"{base_kw} {tok}".strip()
-            return clean_search_keyword(combined)[:45]
+    parts = []
+    if brand:
+        parts.append(brand)
 
-    return base_kw
+    # 商品コードやモデル語を優先的に追加
+    for m in (codes[:2] + models[:2]):
+        if m and m.lower() not in [p.lower() for p in parts]:
+            parts.append(m)
+            if len(parts) >= 3:
+                break
+
+    if cat_word and cat_word.lower() not in [p.lower() for p in parts]:
+        parts.append(cat_word)
+
+    kw = " ".join(parts).strip()
+    if not kw:
+        kw = clean_search_keyword(base_title)
+    return clean_search_keyword(kw)[:45]
 
 
 def build_mercari_search_url(keyword: str) -> str:
@@ -314,9 +365,8 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
                     if w in page_text and w not in hints:
                         hints.append(w)
 
-            model_codes = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9]*\b", page_text)
-            for code in model_codes[:8]:
-                if code not in hints and not UI_PHRASE_PATTERN.search(code):
+            for code in extract_product_codes(page_text):
+                if code not in hints:
                     hints.append(code)
     except Exception as e:
         print(f"   -> 詳細ページ取得エラー ({item_page_url}): {e}")
@@ -389,32 +439,79 @@ def calc_upper_band_price(prices: list) -> int:
     return s[idx]
 
 
-def calc_model_priority_median(yahoo_items: list, fallback_prices: list, source_title: str, detail_hint: str = "") -> tuple:
+def evaluate_item_match(text_lower: str, source_cat: str, brand: str, model_tokens: list, codes: list) -> dict:
+    """ジャンル・ブランド・モデル・商品コードの一致度を評価する"""
+    cand_cat = detect_category_group(text_lower)
+    cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
+    cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
+
+    brand_match = bool(brand and brand.lower() in text_lower)
+    matched_codes = [c for c in codes if len(c) >= 3 and c.lower() in text_lower]
+    matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
+
+    is_strong_match = bool(
+        not cat_mismatch
+        and (cat_match or not source_cat)
+        and (brand_match or len(matched_codes) >= 1)
+        and (len(matched_models) >= 1 or len(matched_codes) >= 1)
+    )
+
+    score = 0
+    if cat_mismatch:
+        score += 1000
+    elif cat_match:
+        score -= 200
+    else:
+        score += 200
+
+    if brand_match:
+        score -= 250
+    else:
+        score += 150
+
+    score -= 300 * len(matched_codes)
+    score -= 150 * len(matched_models)
+
+    return {
+        "cand_cat": cand_cat,
+        "cat_match": cat_match,
+        "cat_mismatch": cat_mismatch,
+        "brand_match": brand_match,
+        "matched_codes": matched_codes,
+        "matched_models": matched_models,
+        "is_strong_match": is_strong_match,
+        "score": score,
+    }
+
+
+def calc_strict_median(yahoo_items: list, fallback_prices: list, source_title: str, detail_hint: str = "") -> tuple:
     if not yahoo_items:
         return calc_trimmed_median(fallback_prices), "全体相場"
 
-    _, model_tokens = extract_model_tokens(source_title, detail_hint)
+    brand, model_tokens, codes = extract_brand_and_model(source_title, detail_hint)
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
 
-    model_matched_prices = []
-    same_cat_prices = []
+    strict_prices = []
+    brand_cat_prices = []
     all_prices = [p for p, _, _ in yahoo_items]
 
     for price, _, text_lower in yahoo_items:
-        cand_cat = detect_category_group(text_lower)
-        if source_cat and cand_cat and source_cat != cand_cat:
+        ev = evaluate_item_match(text_lower, source_cat, brand, model_tokens, codes)
+        if ev["cat_mismatch"]:
             continue
-        if model_tokens and any(t in text_lower for t in model_tokens):
-            model_matched_prices.append(price)
-        if source_cat and cand_cat == source_cat:
-            same_cat_prices.append(price)
+        if ev["is_strong_match"]:
+            strict_prices.append(price)
+        if ev["brand_match"] and (ev["cat_match"] or not source_cat):
+            brand_cat_prices.append(price)
 
-    if len(model_matched_prices) >= 3:
-        return calc_trimmed_median(model_matched_prices), f"モデル語一致({len(model_matched_prices)}件)"
-    if len(same_cat_prices) >= 3:
-        return calc_trimmed_median(same_cat_prices), f"同カテゴリ({len(same_cat_prices)}件)"
-    if model_matched_prices:
-        return calc_trimmed_median(model_matched_prices), f"モデル語一致少({len(model_matched_prices)}件)"
+    if len(strict_prices) >= 2:
+        return calc_trimmed_median(strict_prices), f"厳格一致({len(strict_prices)}件)"
+    if strict_prices:
+        return calc_trimmed_median(strict_prices), f"厳格一致少({len(strict_prices)}件)"
+    if len(brand_cat_prices) >= 2:
+        return calc_trimmed_median(brand_cat_prices), f"ブランド+ジャンル一致({len(brand_cat_prices)}件)"
+    if brand_cat_prices:
+        return calc_trimmed_median(brand_cat_prices), f"ブランド+ジャンル少({len(brand_cat_prices)}件)"
     return calc_trimmed_median(all_prices), "全体相場"
 
 
@@ -422,55 +519,40 @@ def find_best_matching_yahoo_item(yahoo_items: list, target_median: int, source_
     if not yahoo_items or target_median <= 0:
         return "", False, False
 
-    base_tokens, model_tokens = extract_model_tokens(source_title, detail_hint)
+    brand, model_tokens, codes = extract_brand_and_model(source_title, detail_hint)
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
 
-    scored = []
+    best_entry = None
     for price, url, text_lower in yahoo_items:
-        matched_model = [t for t in model_tokens if len(t) >= 2 and t in text_lower]
-        matched_base = [t for t in base_tokens if t in text_lower]
-        cand_cat = detect_category_group(text_lower)
-
-        is_diff_cat = bool(source_cat and cand_cat and source_cat != cand_cat)
-        is_same_cat = bool(source_cat and cand_cat and source_cat == cand_cat)
-
-        cat_penalty = 800 if is_diff_cat else (0 if is_same_cat else 250)
-        no_model_penalty = 200 if (model_tokens and not matched_model) else 0
-
-        score = (
-            cat_penalty
-            + no_model_penalty
-            - (180 * len(matched_model))
-            - (10 * len(matched_base))
-        )
+        ev = evaluate_item_match(text_lower, source_cat, brand, model_tokens, codes)
         price_diff = abs(price - target_median)
+        key = (ev["score"], price_diff)
+        if best_entry is None or key < best_entry[0]:
+            best_entry = (key, price, url, ev)
 
-        scored.append((
-            score,
-            price_diff,
-            price,
-            url,
-            matched_model,
-            cand_cat,
-            is_diff_cat,
-            is_same_cat,
-        ))
+    _, best_price, best_url, ev = best_entry
+    is_strong = ev["is_strong_match"]
+    is_diff_cat = ev["cat_mismatch"]
 
-    _, _, best_price, best_url, best_model, best_cat, is_diff_cat, is_same_cat = min(
-        scored, key=lambda x: (x[0], x[1])
-    )
+    detail_parts = []
+    if ev["cat_match"]:
+        detail_parts.append(f"ジャンル:{source_cat}")
+    if ev["brand_match"] and brand:
+        detail_parts.append(f"ブランド:{brand}")
+    if ev["matched_codes"]:
+        detail_parts.append(f"コード:{','.join(ev['matched_codes'][:2])}")
+    if ev["matched_models"]:
+        detail_parts.append(f"モデル:{','.join(ev['matched_models'][:2])}")
 
-    has_strong_model_match = bool(is_same_cat and len(best_model) >= 1 and not is_diff_cat)
-
-    if has_strong_model_match:
-        match_tag = f"✅モデル語一致({','.join(best_model[:3])})"
+    if is_strong:
+        match_tag = f"✅一致({' / '.join(detail_parts)})"
     elif is_diff_cat:
-        match_tag = f"❌別カテゴリ({source_cat or '不明'} vs {best_cat or '不明'})"
+        match_tag = f"❌別ジャンル({source_cat or '不明'} vs {ev['cand_cat'] or '不明'})"
     else:
-        match_tag = f"⚠️要目視確認(元:{source_cat or '不明'} / 候補:{best_cat or '不明'})"
+        match_tag = f"⚠️要目視確認(元:{source_cat or '不明'} / 候補:{ev['cand_cat'] or '不明'})"
 
     formatted = f"{best_url} （{best_price:,}円 / {match_tag}）"
-    return formatted, has_strong_model_match, is_diff_cat
+    return formatted, is_strong, is_diff_cat
 
 
 def extract_mercari_prices_from_page(page) -> list:
@@ -509,14 +591,14 @@ def fetch_yahoo_raw(keyword: str) -> tuple:
 
 
 def get_yahoo_fleamarket_data(base_title: str, detail_hint: str = "") -> tuple:
+    strict_kw = build_strict_search_keyword(base_title, detail_hint)
     base_kw = clean_search_keyword(base_title)
-    model_kw = build_model_aware_keyword(base_title, detail_hint)
 
     try:
-        used_kw = model_kw or base_kw
+        used_kw = strict_kw or base_kw
         status, yahoo_items, fallback_prices = fetch_yahoo_raw(used_kw)
 
-        if status != 200 or (status == 200 and len(yahoo_items) < 3 and model_kw and model_kw != base_kw):
+        if status != 200 or (status == 200 and len(yahoo_items) < 2 and base_kw and base_kw != used_kw):
             time.sleep(SLEEP_SEC)
             b_status, b_items, b_fallback = fetch_yahoo_raw(base_kw)
             if b_status == 200 and len(b_items) > len(yahoo_items):
@@ -527,13 +609,13 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str = "") -> tuple:
             print(f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, hits=0, trimmed_med=0")
             return 0, 0, "", False, False, [], used_kw
 
-        med, basis_label = calc_model_priority_median(
+        med, basis_label = calc_strict_median(
             yahoo_items, fallback_prices, base_title, detail_hint
         )
         all_prices = [p for p, _, _ in yahoo_items] if yahoo_items else fallback_prices
         upper_price = calc_upper_band_price(all_prices)
 
-        best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
+        best_info, has_strong_match, is_diff_cat = find_best_matching_yahoo_item(
             yahoo_items, med, base_title, detail_hint
         )
         total_hits = len(yahoo_items) if yahoo_items else len(fallback_prices)
@@ -541,7 +623,7 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str = "") -> tuple:
             f"   -> yahoo_fleamarket(sold) kw='{used_kw}' status={status}, "
             f"hits={total_hits}, trimmed_med={med}, upper75={upper_price} [{basis_label}]"
         )
-        return med, upper_price, best_info, has_model_match, is_diff_cat, yahoo_items, used_kw
+        return med, upper_price, best_info, has_strong_match, is_diff_cat, yahoo_items, used_kw
     except Exception as e:
         print(f"   -> yahoo_fleamarket(sold) error: {e}")
         return 0, 0, "", False, False, [], base_kw
@@ -603,13 +685,13 @@ def extract_price_and_title(item, full_url: str) -> tuple:
         before_price = re.sub(r"[¥￥:：]\s*$", "", before_price).strip()
         before_price = re.sub(r"\s+", " ", before_price).strip(" .:-")
 
-        title = before_price[:40]
+        title = before_price[:45]
         if not title and img_alt:
-            title = UI_PHRASE_PATTERN.sub(" ", img_alt).strip()[:40]
+            title = UI_PHRASE_PATTERN.sub(" ", img_alt).strip()[:45]
         if not title:
             slug = full_url.rstrip("/").split("/")[-1]
             if slug and not re.fullmatch(r"[A-Za-z0-9]+", slug):
-                title = urllib.parse.unquote(slug)[:40]
+                title = urllib.parse.unquote(slug)[:45]
 
         if title:
             return val, title
@@ -656,13 +738,13 @@ def format_discord_card(
     yahoo_search_url: str,
     mercari_url: str,
     image_url: str,
-    has_model_match: bool,
+    has_strong_match: bool,
     is_diff_cat: bool,
 ) -> str:
-    if has_model_match and not is_diff_cat:
-        badge = "🟢 モデル語一致あり"
+    if has_strong_match and not is_diff_cat:
+        badge = "🟢 ジャンル/ブランド/モデル一致"
     elif is_diff_cat:
-        badge = "🔴 別カテゴリ"
+        badge = "🔴 別ジャンル"
     else:
         badge = "🟡 要目視確認"
 
@@ -678,7 +760,7 @@ def format_discord_card(
     lines = [
         f"{title}  {badge} {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: {ref_source}）",
-        f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（語: {used_kw}）",
+        f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
     ]
     if yahoo_best_info:
@@ -726,8 +808,8 @@ def is_goal_reached(new_checked_count: int, profit_2000_plus_count: int) -> bool
 
 
 def main() -> None:
-    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=15000)
-    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=15000)
+    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=20000)
+    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=20000)
     checked_pages = load_checked_pages()
 
     print(
@@ -751,6 +833,8 @@ def main() -> None:
     skipped_known_page_count = 0
     over_budget_count = 0
     skipped_parse_count = 0
+    unmatched_skipped_count = 0
+    current_max_page = max(INITIAL_MAX_PAGE, max(checked_pages) if checked_pages else INITIAL_MAX_PAGE)
     reset_count = 0
 
     with sync_playwright() as p:
@@ -770,8 +854,8 @@ def main() -> None:
 
         try:
             while not is_goal_reached(new_checked_count, len(profit_candidates)):
-                candidate_pages, reset_count = get_next_unchecked_pages(
-                    checked_pages | newly_checked_pages, reset_count
+                candidate_pages, current_max_page, reset_count = get_next_unchecked_pages(
+                    checked_pages | newly_checked_pages, current_max_page, reset_count
                 )
                 if not candidate_pages:
                     print("これ以上巡回できる新しいページが見つからないためループを終了します")
@@ -781,7 +865,6 @@ def main() -> None:
                     if is_goal_reached(new_checked_count, len(profit_candidates)):
                         break
 
-                    # すでに見たことあるページは飛ばす
                     if page in checked_pages or page in newly_checked_pages:
                         skipped_known_page_count += 1
                         continue
@@ -799,13 +882,12 @@ def main() -> None:
                         newly_checked_pages.add(page)
                         continue
 
-                    # 新しいページとして記録
                     newly_checked_pages.add(page)
 
                     soup = BeautifulSoup(res.text, "html.parser")
                     items = soup.select("a[href*='/store/']")
                     print(
-                        f"[page {page}] 新規ページ取得 status=200, リンク数={len(items)}件 | "
+                        f"[page {page}] ページ取得 status=200, リンク数={len(items)}件 | "
                         f"新規調査:{new_checked_count}/{MIN_NEW_ITEMS_TO_CHECK}件 | "
                         f"2000円以上:{len(profit_candidates)}/{MIN_PROFIT_ITEMS_FOUND}件"
                     )
@@ -829,7 +911,6 @@ def main() -> None:
                             skipped_parse_count += 1
                             continue
 
-                        # 今までに調べたことがある商品・通知済み商品は飛ばす
                         if full_url in checked_urls or full_url in notified_urls:
                             skipped_known_url_count += 1
                             continue
@@ -847,11 +928,11 @@ def main() -> None:
                         newly_checked_urls.add(full_url)
 
                         image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
-                        model_kw = build_model_aware_keyword(title, detail_hint)
+                        strict_kw = build_strict_search_keyword(title, detail_hint)
                         base_kw = clean_search_keyword(title)
 
-                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, model_kw or base_kw)
-                        if mercari_sold == 0 and model_kw and model_kw != base_kw:
+                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, strict_kw or base_kw)
+                        if mercari_sold == 0 and strict_kw and strict_kw != base_kw:
                             time.sleep(SLEEP_SEC)
                             mercari_sold = get_mercari_sold_price_playwright(mercari_page, base_kw)
 
@@ -860,7 +941,7 @@ def main() -> None:
                             yahoo_sold,
                             yahoo_upper75,
                             yahoo_best_info,
-                            has_model_match,
+                            has_strong_match,
                             is_diff_cat,
                             yahoo_items,
                             used_yahoo_kw,
@@ -868,7 +949,7 @@ def main() -> None:
                         time.sleep(SLEEP_SEC)
 
                         yahoo_search_url = build_yahoo_fleamarket_search_url(used_yahoo_kw or base_kw)
-                        mercari_url = build_mercari_search_url(model_kw or base_kw)
+                        mercari_url = build_mercari_search_url(strict_kw or base_kw)
 
                         ref_source, ref_price, trefac_cheaper_by = compute_best_price_diff(
                             buy_price, mercari_sold, yahoo_sold, yahoo_upper75
@@ -883,9 +964,13 @@ def main() -> None:
                         )
 
                         if detail_hint and yahoo_items:
-                            yahoo_best_info, has_model_match, is_diff_cat = find_best_matching_yahoo_item(
+                            yahoo_best_info, has_strong_match, is_diff_cat = find_best_matching_yahoo_item(
                                 yahoo_items, yahoo_sold or yahoo_upper75, title, detail_hint
                             )
+
+                        if STRICT_MATCH_ONLY and (is_diff_cat or not has_strong_match):
+                            unmatched_skipped_count += 1
+                            continue
 
                         if trefac_cheaper_by is not None and trefac_cheaper_by >= MIN_PRICE_DIFF:
                             card_payload = {
@@ -901,13 +986,13 @@ def main() -> None:
                                 "yahoo_search_url": yahoo_search_url,
                                 "mercari_url": mercari_url,
                                 "image_url": image_url,
-                                "has_model_match": has_model_match,
+                                "has_strong_match": has_strong_match,
                                 "is_diff_cat": is_diff_cat,
                             }
                             profit_candidates.append((trefac_cheaper_by, card_payload))
                             newly_notified_urls.add(full_url)
                             print(
-                                f"   -> ★ 2,000円以上利益候補をキャッチ！ "
+                                f"   -> ★ 一致確認＆2,000円以上候補をキャッチ！ "
                                 f"({len(profit_candidates)}/{MIN_PROFIT_ITEMS_FOUND}件, 差額:{diff_display})"
                             )
         finally:
@@ -922,19 +1007,20 @@ def main() -> None:
 
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
-        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=15000)
+        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=20000)
 
     print(
         f"集計完了: 新規相場調査={new_checked_count}件 / 既知商品スキップ={skipped_known_url_count}件 / "
         f"既知ページスキップ={skipped_known_page_count}件 / 10,000円超除外={over_budget_count}件 / "
-        f"抽出対象外={skipped_parse_count}件 / 2000円以上発見={len(profit_candidates)}件 / "
-        f"通知送信数={len(hits)}件 / 目標達成={is_goal_reached(new_checked_count, len(profit_candidates))}"
+        f"抽出対象外={skipped_parse_count}件 / 不一致除外={unmatched_skipped_count}件 / "
+        f"2000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
+        f"目標達成={is_goal_reached(new_checked_count, len(profit_candidates))}"
     )
 
     if hits:
         send_discord_hits(hits)
         notified_urls.update(newly_notified_urls)
-        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=15000)
+        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=20000)
 
 
 if __name__ == "__main__":
