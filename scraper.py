@@ -28,23 +28,23 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・安全終了ガードのパラメータ設定
+# 探索・達成条件・安全終了ガードのパラメータ設定（5個以上を確実に拾う）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
 
-MIN_PROFIT_ITEMS_FOUND = 5          # 5個見つかったら即終了
-MAX_NOTIFY_ITEMS = 5                # Discordに送る最大件数（5個）
+MIN_PROFIT_ITEMS_FOUND = 5          # 最低ライン目安（5個以上を狙う）
+MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（5個以上対応）
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）で必ず終了
-MAX_NEW_CHECKS_PER_RUN = 180        # 1回の実行で新規調査する上限件数
+MAX_NEW_CHECKS_PER_RUN = 240        # 1回の実行で新規調査する上限件数
 
 INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
 PAGE_EXPAND_STEP = 250              # ページが尽きたときに増やすページ数
 MAX_EXPANDED_PAGE = 2500            # 探索ページ上限の最大値
-MAX_EMPTY_ROUNDS_RESET = 20         # 5個達成を目指して再探索するリセット上限
-SLEEP_SEC = 0.05                    # リクエスト間の待機秒数
+MAX_EMPTY_ROUNDS_RESET = 20         # 5個以上を目指して再探索するリセット上限
+SLEEP_SEC = 0.02                    # リクエスト間の待機秒数
 
 # ==============================================================================
 # HTTPヘッダ・除外/無視ワード定義（色・サイズは無視、ノイズ/原産国/表ラベル除外）
@@ -196,7 +196,7 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
 
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
-        print(f"5個達成を目指してページ履歴をリセットし、1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
+        print(f"5個以上を目指してページ履歴をリセットし、1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
         fresh = list(range(1, INITIAL_MAX_PAGE + 1))
         return fresh, INITIAL_MAX_PAGE, reset_count, True
 
@@ -401,7 +401,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
-        res = requests.get(item_page_url, headers=HEADERS, timeout=7)
+        res = requests.get(item_page_url, headers=HEADERS, timeout=5)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
             for tag in soup.select("header, footer, nav, script, style, noscript"):
@@ -552,14 +552,14 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
 def extract_mercari_prices_from_page(page) -> list:
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=2000)
-        page.wait_for_timeout(300)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=1200)
+        page.wait_for_timeout(150)
     except Exception:
         pass
 
     blocks = page.evaluate("""() => {
         const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"], [data-testid="search-result"] a'));
-        const texts = els.slice(0, 80).map(el => el.innerText || '');
+        const texts = els.slice(0, 60).map(el => el.innerText || '');
         if (texts.length > 0) return texts;
         return [document.body ? document.body.innerText : ''];
     }""")
@@ -583,7 +583,7 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         return 0, "", False, False, kw
 
     try:
-        res = requests.get(url, headers=HEADERS, timeout=7)
+        res = requests.get(url, headers=HEADERS, timeout=5)
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
@@ -608,7 +608,7 @@ def get_mercari_sold_price_playwright(mercari_page, keyword: str) -> int:
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=8000)
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=6000)
         status = resp.status if resp else 0
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
@@ -686,11 +686,14 @@ def format_discord_card(
     yahoo_search_url: str,
     mercari_url: str,
     image_url: str,
+    rank: int,
+    total: int,
 ) -> str:
     tag = "🔥 5,000円以上差額！" if trefac_cheaper_by >= TARGET_PROFIT_DIFF else "✨ 2,000円以上利益候補！"
     diff_text = format_diff_str(trefac_cheaper_by)
 
     lines = [
+        f"🚨 トレファク仕入候補 ({rank}/{total})",
         f"{title}  🟢 同一商品一致 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: {ref_source}）",
         f"📊 一致中央値: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
@@ -716,12 +719,12 @@ def send_discord_hits(hits: list) -> None:
         print("Discord通知: DISCORD_WEBHOOK が未設定または不正のため送信スキップ")
         return
 
-    for idx, item_text in enumerate(hits[:MAX_NOTIFY_ITEMS], start=1):
-        msg = f"🚨 トレファク仕入候補 ({idx}/{MAX_NOTIFY_ITEMS})\n{item_text}".strip()[:1800]
-        if not msg:
+    for idx, msg in enumerate(hits[:MAX_NOTIFY_ITEMS], start=1):
+        payload_text = (msg or "").strip()[:1800]
+        if not payload_text:
             continue
         try:
-            res = requests.post(WEBHOOK_URL, json={"content": msg}, timeout=15)
+            res = requests.post(WEBHOOK_URL, json={"content": payload_text}, timeout=10)
             print(f"Discord通知 [{idx}] status={res.status_code}")
             if res.status_code >= 400:
                 print(f"Discord通知エラー本文: {res.text[:300]}")
@@ -731,12 +734,8 @@ def send_discord_hits(hits: list) -> None:
 
 
 # ==============================================================================
-# 完了判定（5個で即終了＋時間・新規調査数の安全上限で必ず終了）
+# 完了判定（5個以上を拾う・時間/新規調査数の安全上限で必ず終了）
 # ==============================================================================
-def is_goal_reached(profit_count: int) -> bool:
-    return profit_count >= MIN_PROFIT_ITEMS_FOUND
-
-
 def should_stop_run(start_time: float, new_checked_count: int) -> tuple:
     elapsed = time.monotonic() - start_time
     if elapsed >= MAX_RUN_SECONDS:
@@ -759,7 +758,7 @@ def main() -> None:
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・未調査URL・色/サイズ無視・"
-        f"{MIN_PROFIT_ITEMS_FOUND}件で即終了（最大{MAX_RUN_SECONDS}秒/新規{MAX_NEW_CHECKS_PER_RUN}件で終了）"
+        f"{MIN_PROFIT_ITEMS_FOUND}個以上を収集（最大{MAX_RUN_SECONDS}秒/新規{MAX_NEW_CHECKS_PER_RUN}件で終了）"
     )
 
     profit_candidates = []
@@ -791,7 +790,7 @@ def main() -> None:
         mercari_page = context.new_page()
 
         try:
-            while not is_goal_reached(len(profit_candidates)):
+            while True:
                 stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
                 if stop_now:
                     print(f"{stop_reason}したため探索を終了します")
@@ -808,10 +807,6 @@ def main() -> None:
                     break
 
                 for page in candidate_pages:
-                    if is_goal_reached(len(profit_candidates)):
-                        print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため即終了します")
-                        break
-
                     stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
                     if stop_now:
                         print(f"{stop_reason}したため探索を終了します")
@@ -822,7 +817,7 @@ def main() -> None:
 
                     page_url = build_page_url(BASE_TARGET_URL, page)
                     try:
-                        res = requests.get(page_url, headers=HEADERS, timeout=7)
+                        res = requests.get(page_url, headers=HEADERS, timeout=5)
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         newly_checked_pages.add(page)
@@ -837,17 +832,13 @@ def main() -> None:
                     items = soup.select("a[href*='/store/']")
                     print(
                         f"[page {page}] status=200, リンク={len(items)}件 | "
-                        f"候補:{len(profit_candidates)}/{MIN_PROFIT_ITEMS_FOUND}件"
+                        f"発見:{len(profit_candidates)}件（目標:{MIN_PROFIT_ITEMS_FOUND}件以上）"
                     )
 
                     if not items:
                         continue
 
                     for item in items:
-                        if is_goal_reached(len(profit_candidates)):
-                            print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため即終了します")
-                            break
-
                         stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
                         if stop_now:
                             print(f"{stop_reason}したため探索を終了します")
@@ -890,12 +881,12 @@ def main() -> None:
                         )
                         time.sleep(SLEEP_SEC)
 
-                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, used_kw)
-                        time.sleep(SLEEP_SEC)
-
                         if is_diff_cat or not has_match:
                             unmatched_skipped_count += 1
                             continue
+
+                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, used_kw)
+                        time.sleep(SLEEP_SEC)
 
                         ref_source, ref_price, trefac_cheaper_by = compute_best_price_diff(
                             buy_price, mercari_sold, yahoo_sold
@@ -918,22 +909,24 @@ def main() -> None:
                             }
                             profit_candidates.append((trefac_cheaper_by, card_payload))
                             newly_notified_urls.add(full_url)
+                            status_mark = "5個以上達成！" if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
                             print(
-                                f"   -> ★ 5個中 {len(profit_candidates)}件目キャッチ！"
-                                f"（差額:{format_diff_str(trefac_cheaper_by)}）"
+                                f"   -> ★ {len(profit_candidates)}件目キャッチ！"
+                                f"（差額:{format_diff_str(trefac_cheaper_by)} / {status_mark}）"
                             )
 
-                            if is_goal_reached(len(profit_candidates)):
-                                print(f"{MIN_PROFIT_ITEMS_FOUND}件達成したため即終了します")
-                                break
-
-                    if is_goal_reached(len(profit_candidates)) or should_stop_run(start_time, new_checked_count)[0]:
+                    if should_stop_run(start_time, new_checked_count)[0]:
                         break
         finally:
             browser.close()
 
     profit_candidates.sort(key=lambda x: x[0], reverse=True)
-    hits = [format_discord_card(**payload) for _, payload in profit_candidates[:MAX_NOTIFY_ITEMS]]
+    selected_payloads = [payload for _, payload in profit_candidates[:MAX_NOTIFY_ITEMS]]
+    total_to_send = len(selected_payloads)
+    hits = [
+        format_discord_card(**payload, rank=idx, total=total_to_send)
+        for idx, payload in enumerate(selected_payloads, start=1)
+    ]
 
     if newly_checked_pages:
         checked_pages.update(newly_checked_pages)
@@ -943,11 +936,12 @@ def main() -> None:
         checked_urls.update(newly_checked_urls)
         save_url_set(checked_urls, CHECKED_URLS_FILE, cap=30000)
 
+    reached_five_plus = len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
     print(
         f"集計完了: 新規調査={new_checked_count}件 / 売切除外={sold_skipped_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 一致除外={unmatched_skipped_count}件 / "
         f"2000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
-        f"5個達成={is_goal_reached(len(profit_candidates))}"
+        f"5個以上達成={reached_five_plus}"
     )
 
     if hits:
