@@ -159,24 +159,23 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
     unchecked = [p for p in all_pages if p not in checked_pages]
 
     if unchecked:
-        return unchecked, current_max_page, reset_count
+        return unchecked, current_max_page, reset_count, False
 
     if current_max_page < MAX_EXPANDED_PAGE:
         next_max = min(MAX_EXPANDED_PAGE, current_max_page + PAGE_EXPAND_STEP)
         print(f"1〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
         expanded = [p for p in range(current_max_page + 1, next_max + 1) if p not in checked_pages]
         if expanded:
-            return expanded, next_max, reset_count
+            return expanded, next_max, reset_count, False
 
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
         print(f"未調査ページがなくなったため、ページ履歴をリセットして1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
-        checked_pages.clear()
         fresh = list(range(1, INITIAL_MAX_PAGE + 1))
-        return fresh, INITIAL_MAX_PAGE, reset_count
+        return fresh, INITIAL_MAX_PAGE, reset_count, True
 
     print("探索上限・リセット上限に達したためループを終了します")
-    return [], current_max_page, reset_count
+    return [], current_max_page, reset_count, False
 
 
 def build_page_url(base_url: str, page_num: int) -> str:
@@ -869,9 +868,13 @@ def main() -> None:
 
         try:
             while not is_goal_reached(new_checked_count, len(profit_candidates)) and not stop_due_to_stagnation:
-                candidate_pages, current_max_page, reset_count = get_next_unchecked_pages(
+                candidate_pages, current_max_page, reset_count, did_reset = get_next_unchecked_pages(
                     checked_pages | newly_checked_pages, current_max_page, reset_count
                 )
+                if did_reset:
+                    checked_pages.clear()
+                    newly_checked_pages.clear()
+
                 if not candidate_pages:
                     print("これ以上巡回できる新しいページが見つからないためループを終了します")
                     break
