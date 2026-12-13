@@ -1,3 +1,4 @@
+import builtins
 import json
 import os
 import re
@@ -6,6 +7,15 @@ import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
+
+# すべての print をリアルタイム出力（flush=True）にする
+_orig_print = builtins.print
+
+
+def print(*args, **kwargs):
+    kwargs.setdefault("flush", True)
+    _orig_print(*args, **kwargs)
+
 
 # ==============================================================================
 # 環境変数・ファイルパス設定
@@ -272,19 +282,13 @@ def tokenize_item_tokens(text: str) -> list:
 
 
 def extract_product_codes(text: str) -> list:
-    """
-    本物の型番コードのみ抽出（W31や.5cmや2桁サイズ数字は型番として扱わない）
-    例: cm996ry2, if4215, bn-21fl-068
-    """
     src = strip_color_size_and_noise(text or "")
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9\-]*\b", src)
     codes = []
     for m in matches:
         c = m.strip(" -_").lower()
-        # w31 / l32 / s10 のようなウエスト・サイズ表記を除外
         if re.fullmatch(r"[wl]\d{1,3}", c):
             continue
-        # 数字だけの短いコード（例: 275, 31）は除外
         if re.fullmatch(r"\d{1,4}", c):
             continue
         if len(c) < 4:
@@ -867,10 +871,12 @@ def main() -> None:
 
                         new_checked_count += 1
                         newly_checked_urls.add(full_url)
+                        print(f"   -> 新規調査 [{new_checked_count}] {title} ({buy_price:,}円) {full_url}")
 
                         image_url, detail_hint, sold_out = fetch_trefac_detail_info(item, full_url)
                         if sold_out:
                             sold_skipped_count += 1
+                            print("   -> 売切のため除外")
                             continue
 
                         kw = build_search_keyword(title, detail_hint)
