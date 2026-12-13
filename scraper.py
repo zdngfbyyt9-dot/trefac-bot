@@ -40,9 +40,10 @@ MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（5個以上�
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）で必ず終了
 MAX_NEW_CHECKS_PER_RUN = 240        # 1回の実行で新規調査する上限件数
 
+FRONT_PRIORITY_MAX_PAGE = 150       # まず優先的に巡回する前方ページ上限
 INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 250              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 2500            # 探索ページ上限の最大値
+PAGE_EXPAND_STEP = 200              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
 MAX_EMPTY_ROUNDS_RESET = 20         # 5個以上を目指して再探索するリセット上限
 SLEEP_SEC = 0.02                    # リクエスト間の待機秒数
 
@@ -181,12 +182,17 @@ def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> Non
 
 
 def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_count: int) -> tuple:
-    all_pages = list(range(1, current_max_page + 1))
-    unchecked = [p for p in all_pages if p not in checked_pages]
+    # 1. まずは前方（1〜FRONT_PRIORITY_MAX_PAGE）の未調査ページを優先
+    front_unchecked = [p for p in range(1, FRONT_PRIORITY_MAX_PAGE + 1) if p not in checked_pages]
+    if front_unchecked:
+        return front_unchecked, max(current_max_page, INITIAL_MAX_PAGE), reset_count, False
 
+    # 2. 現在の探索上限内の未調査ページ
+    unchecked = [p for p in range(1, current_max_page + 1) if p not in checked_pages]
     if unchecked:
         return unchecked, current_max_page, reset_count, False
 
+    # 3. 探索上限を拡張
     if current_max_page < MAX_EXPANDED_PAGE:
         next_max = min(MAX_EXPANDED_PAGE, current_max_page + PAGE_EXPAND_STEP)
         print(f"1〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
@@ -194,6 +200,7 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
         if expanded:
             return expanded, next_max, reset_count, False
 
+    # 4. 5個以上を目指してページ履歴をリセットし、1ページ目から再探索
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
         print(f"5個以上を目指してページ履歴をリセットし、1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
@@ -319,10 +326,10 @@ def extract_brand_and_model_tokens(source_title: str, detail_hint: str = "") -> 
         model_tokens = [t for t in title_toks[1:] if len(t) >= 2 and t not in brand_parts]
 
     for dt in detail_toks:
-        if dt not in brand_parts and dt not in model_tokens and len(dt) >= 2 and len(model_tokens) < 5:
+        if dt not in brand_parts and dt not in model_tokens and len(dt) >= 2 and len(model_tokens) < 6:
             model_tokens.append(dt)
 
-    return brand, model_tokens[:5]
+    return brand, model_tokens[:6]
 
 
 def build_search_keyword(base_title: str, detail_hint: str = "") -> str:
@@ -501,8 +508,9 @@ def evaluate_same_item_match(
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
     model_match = bool(not cat_mismatch and brand_match and (cat_match or not source_cat) and len(matched_models) >= 1)
+    brand_cat_match = bool(not cat_mismatch and brand_match and cat_match and not model_tokens)
 
-    matched = bool(code_match or image_match or model_match)
+    matched = bool(code_match or image_match or model_match or brand_cat_match)
 
     if code_match:
         match_type = f"型番一致({','.join(matched_codes[:2])})"
@@ -510,6 +518,8 @@ def evaluate_same_item_match(
         match_type = "同一画像一致"
     elif model_match:
         match_type = f"同一モデル一致({','.join(matched_models[:2])})"
+    elif brand_cat_match:
+        match_type = f"ブランド+カテゴリ一致({brand}/{cand_cat})"
     else:
         match_type = ""
 
