@@ -28,7 +28,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・安全終了ガードのパラメータ設定（5個以上を確実に拾う）
+# 探索・達成条件・安全終了ガードのパラメータ設定（1ページ目開始・5個以上収集）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -40,7 +40,7 @@ MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（5個以上�
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）で必ず終了
 MAX_NEW_CHECKS_PER_RUN = 240        # 1回の実行で新規調査する上限件数
 
-FRONT_PRIORITY_MAX_PAGE = 150       # まず優先的に巡回する前方ページ上限
+START_PAGE = 1                      # 毎回1ページ目から開始
 INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
 PAGE_EXPAND_STEP = 200              # ページが尽きたときに増やすページ数
 MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
@@ -159,19 +159,6 @@ def save_url_set(url_set: set, filepath: str, cap: int = 30000) -> None:
         print(f"履歴ファイルの保存エラー（{filepath}）: {e}")
 
 
-def load_checked_pages(filepath: str = CHECKED_PAGES_FILE) -> set:
-    if not os.path.exists(filepath):
-        return set()
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return set(int(p) for p in data if int(p) >= 1)
-    except Exception as e:
-        print(f"調査済ページ履歴の読み込みエラー（新規開始）: {e}")
-    return set()
-
-
 def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> None:
     try:
         trimmed = sorted(page_set)
@@ -182,29 +169,21 @@ def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> Non
 
 
 def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_count: int) -> tuple:
-    # 1. まずは前方（1〜FRONT_PRIORITY_MAX_PAGE）の未調査ページを優先
-    front_unchecked = [p for p in range(1, FRONT_PRIORITY_MAX_PAGE + 1) if p not in checked_pages]
-    if front_unchecked:
-        return front_unchecked, max(current_max_page, INITIAL_MAX_PAGE), reset_count, False
-
-    # 2. 現在の探索上限内の未調査ページ
-    unchecked = [p for p in range(1, current_max_page + 1) if p not in checked_pages]
+    unchecked = [p for p in range(START_PAGE, current_max_page + 1) if p not in checked_pages]
     if unchecked:
         return unchecked, current_max_page, reset_count, False
 
-    # 3. 探索上限を拡張
     if current_max_page < MAX_EXPANDED_PAGE:
         next_max = min(MAX_EXPANDED_PAGE, current_max_page + PAGE_EXPAND_STEP)
-        print(f"1〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
+        print(f"{START_PAGE}〜{current_max_page}ページを巡回済みのため、探索上限を{next_max}ページへ拡張します")
         expanded = [p for p in range(current_max_page + 1, next_max + 1) if p not in checked_pages]
         if expanded:
             return expanded, next_max, reset_count, False
 
-    # 4. 5個以上を目指してページ履歴をリセットし、1ページ目から再探索
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
-        print(f"5個以上を目指してページ履歴をリセットし、1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
-        fresh = list(range(1, INITIAL_MAX_PAGE + 1))
+        print(f"5個以上を目指してページ履歴をリセットし、{START_PAGE}ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
+        fresh = list(range(START_PAGE, INITIAL_MAX_PAGE + 1))
         return fresh, INITIAL_MAX_PAGE, reset_count, True
 
     print("リセット上限に達したためループを終了します")
@@ -759,11 +738,11 @@ def main() -> None:
     start_time = time.monotonic()
     notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
     checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
-    checked_pages = load_checked_pages()
+    checked_pages = set()  # 毎回1ページ目からスタート
 
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
-        f"調査済ページ: {len(checked_pages)}ページ"
+        f"開始ページ: {START_PAGE}ページ目から"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
@@ -919,7 +898,11 @@ def main() -> None:
                             }
                             profit_candidates.append((trefac_cheaper_by, card_payload))
                             newly_notified_urls.add(full_url)
-                            status_mark = "5個以上達成！" if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
+                            status_mark = (
+                                "5個以上達成！"
+                                if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
+                                else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
+                            )
                             print(
                                 f"   -> ★ {len(profit_candidates)}件目キャッチ！"
                                 f"（差額:{format_diff_str(trefac_cheaper_by)} / {status_mark}）"
@@ -939,8 +922,7 @@ def main() -> None:
     ]
 
     if newly_checked_pages:
-        checked_pages.update(newly_checked_pages)
-        save_checked_pages(checked_pages)
+        save_checked_pages(newly_checked_pages)
 
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
