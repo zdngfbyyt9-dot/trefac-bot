@@ -26,35 +26,37 @@ NOTIFIED_CACHE_FILE = "notified_urls.json"
 CHECKED_URLS_FILE = "checked_urls.json"
 
 # ==============================================================================
-# 探索・達成条件・安全終了ガードのパラメータ設定（5個以上を確実に拾う）
+# 探索・達成条件・安全終了ガードのパラメータ設定（件数制限なし・5個以上収集）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
 
 MIN_PROFIT_ITEMS_FOUND = 5          # 最低ライン（5個以上）
-MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数
+MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数（制限なし方針に合わせ拡大）
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
-MAX_NEW_CHECKS_PER_RUN = 400        # 1回の実行で新規調査する上限件数
+MAX_NEW_CHECKS_PER_RUN = 500        # 1回の実行で新規調査する上限件数
+PAGES_PER_ROUND = 5                 # 1周あたり各クエリで見るページ数（偏り防止）
 MAX_PAGES_PER_QUERY = 25            # 1キーワードあたりの最大ページ数
+YAHOO_SLEEP_SEC = 0.25              # Yahoo!フリマ429防止のための待機秒数
 
-# 10,000円以下・差額2,000円以上が出やすい狙い目キーワード群
+# 多様なジャンル・ブランドをバランスよく巡回するクエリ群
 SEARCH_QUERIES = [
     "",
+    "THE NORTH FACE",
+    "PORTER",
+    "COACH",
+    "BURBERRY",
     "NIKE",
     "adidas",
+    "COMME des GARCONS",
+    "POLO RALPH LAUREN",
+    "UNITED ARROWS",
     "BEAMS",
     "SHIPS",
-    "UNITED ARROWS",
-    "POLO RALPH LAUREN",
-    "THE NORTH FACE",
-    "COACH",
-    "PORTER",
-    "CONVERSE",
     "NEW BALANCE",
-    "BURBERRY",
-    "COMME des GARCONS",
+    "CONVERSE",
 ]
 
 # ==============================================================================
@@ -504,7 +506,13 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         return 0, "", False, False, kw
 
     try:
-        res = requests.get(url, headers=HEADERS, timeout=3.5)
+        time.sleep(YAHOO_SLEEP_SEC)
+        res = requests.get(url, headers=HEADERS, timeout=4.0)
+        if res.status_code == 429:
+            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため2秒待機）")
+            time.sleep(2.0)
+            res = requests.get(url, headers=HEADERS, timeout=4.0)
+
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
@@ -639,7 +647,7 @@ def main() -> None:
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・未調査URL・色/サイズ無視・"
-        f"{MIN_PROFIT_ITEMS_FOUND}個以上を収集（最大{MAX_RUN_SECONDS}秒/新規{MAX_NEW_CHECKS_PER_RUN}件で終了）"
+        f"{MIN_PROFIT_ITEMS_FOUND}個以上を収集（件数制限なし / 最大{MAX_RUN_SECONDS}秒）"
     )
 
     profit_candidates = []
@@ -652,116 +660,130 @@ def main() -> None:
     sold_skipped_count = 0
     unmatched_skipped_count = 0
 
+    exhausted_queries = set()
     stopped = False
-    for query_word in SEARCH_QUERIES:
-        stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
-        if stop_now:
-            print(f"{stop_reason}したため探索を終了します")
-            stopped = True
-            break
 
-        q_label = query_word if query_word else "全件検索"
-        print(f"=== 検索クエリ切替: [{q_label}]（現在 {len(profit_candidates)}件発見） ===")
+    # ラウンドごとに各クエリを PAGES_PER_ROUND ページずつ巡回し、全ブランドに機会を回す
+    for round_start_page in range(1, MAX_PAGES_PER_QUERY + 1, PAGES_PER_ROUND):
+        round_end_page = min(MAX_PAGES_PER_QUERY, round_start_page + PAGES_PER_ROUND - 1)
+        print(f"=== 巡回ラウンド: ページ {round_start_page}〜{round_end_page}（現在 {len(profit_candidates)}件発見） ===")
 
-        for page in range(1, MAX_PAGES_PER_QUERY + 1):
+        for query_word in SEARCH_QUERIES:
+            if query_word in exhausted_queries:
+                continue
+
             stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
             if stop_now:
                 print(f"{stop_reason}したため探索を終了します")
                 stopped = True
                 break
 
-            page_url = build_query_page_url(query_word, page)
-            try:
-                res = requests.get(page_url, headers=HEADERS, timeout=3.5)
-            except Exception as e:
-                print(f"[{q_label} / page {page}] 取得エラー: {e}")
-                continue
+            q_label = query_word if query_word else "全件検索"
 
-            if res.status_code != 200:
-                break
-
-            soup = BeautifulSoup(res.text, "html.parser")
-            items = soup.select("a[href*='/store/']")
-            print(
-                f"[{q_label} / page {page}] status=200, リンク={len(items)}件 | "
-                f"発見:{len(profit_candidates)}件（目標:{MIN_PROFIT_ITEMS_FOUND}件以上）"
-            )
-
-            if not items:
-                break
-
-            for item in items:
+            for page in range(round_start_page, round_end_page + 1):
                 stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
                 if stop_now:
                     print(f"{stop_reason}したため探索を終了します")
                     stopped = True
                     break
 
-                href = item.get("href", "")
-                raw_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
-                full_url = normalize_item_url(raw_url)
-                if not href or not full_url or full_url in seen_urls:
+                page_url = build_query_page_url(query_word, page)
+                try:
+                    res = requests.get(page_url, headers=HEADERS, timeout=3.5)
+                except Exception as e:
+                    print(f"[{q_label} / page {page}] 取得エラー: {e}")
                     continue
 
-                seen_urls.add(full_url)
+                if res.status_code != 200:
+                    exhausted_queries.add(query_word)
+                    break
 
-                if "step=" in full_url or "shop=" in full_url or "/search" in full_url:
-                    continue
-
-                if full_url in checked_urls or full_url in notified_urls:
-                    continue
-
-                buy_price, title = extract_price_and_title(item, full_url)
-                if not buy_price or not title:
-                    continue
-
-                if buy_price > MAX_BUY_PRICE:
-                    over_budget_count += 1
-                    continue
-
-                new_checked_count += 1
-                newly_checked_urls.add(full_url)
-                print(f"   -> 新規調査 [{new_checked_count}] {title} ({buy_price:,}円) {full_url}")
-
-                image_url, detail_hint, sold_out = fetch_trefac_detail_info(item, full_url)
-                if sold_out:
-                    sold_skipped_count += 1
-                    print("   -> 売切のため除外")
-                    continue
-
-                yahoo_sold, yahoo_best_info, has_match, is_diff_cat, used_kw = get_yahoo_fleamarket_data(
-                    title, detail_hint, image_url
+                soup = BeautifulSoup(res.text, "html.parser")
+                items = soup.select("a[href*='/store/']")
+                print(
+                    f"[{q_label} / page {page}] status=200, リンク={len(items)}件 | "
+                    f"発見:{len(profit_candidates)}件（目標:{MIN_PROFIT_ITEMS_FOUND}件以上）"
                 )
 
-                if is_diff_cat or not has_match:
-                    unmatched_skipped_count += 1
-                    continue
+                if not items:
+                    exhausted_queries.add(query_word)
+                    break
 
-                if yahoo_sold > 0:
-                    trefac_cheaper_by = yahoo_sold - buy_price
-                    if trefac_cheaper_by >= MIN_PRICE_DIFF:
-                        card_payload = {
-                            "title": title,
-                            "used_kw": used_kw,
-                            "buy_price": buy_price,
-                            "trefac_cheaper_by": trefac_cheaper_by,
-                            "yahoo_sold": yahoo_sold,
-                            "full_url": full_url,
-                            "yahoo_best_info": yahoo_best_info,
-                            "yahoo_search_url": build_yahoo_fleamarket_search_url(used_kw),
-                            "image_url": image_url,
-                        }
-                        profit_candidates.append((trefac_cheaper_by, card_payload))
-                        newly_notified_urls.add(full_url)
-                        status_mark = (
-                            "5個以上達成！"
-                            if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
-                            else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
-                        )
-                        print(
-                            f"   -> ★ {len(profit_candidates)}件目キャッチ！"
-                            f"（差額:{format_diff_str(trefac_cheaper_by)} / {status_mark}）"
-                        )
+                for item in items:
+                    stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
+                    if stop_now:
+                        print(f"{stop_reason}したため探索を終了します")
+                        stopped = True
+                        break
+
+                    href = item.get("href", "")
+                    raw_url = href if href.startswith("http") else f"https://www.trefac.jp{href}"
+                    full_url = normalize_item_url(raw_url)
+                    if not href or not full_url or full_url in seen_urls:
+                        continue
+
+                    seen_urls.add(full_url)
+
+                    if "step=" in full_url or "shop=" in full_url or "/search" in full_url:
+                        continue
+
+                    if full_url in checked_urls or full_url in notified_urls:
+                        continue
+
+                    buy_price, title = extract_price_and_title(item, full_url)
+                    if not buy_price or not title:
+                        continue
+
+                    if buy_price > MAX_BUY_PRICE:
+                        over_budget_count += 1
+                        continue
+
+                    new_checked_count += 1
+                    newly_checked_urls.add(full_url)
+                    print(f"   -> 新規調査 [{new_checked_count}] {title} ({buy_price:,}円) {full_url}")
+
+                    image_url, detail_hint, sold_out = fetch_trefac_detail_info(item, full_url)
+                    if sold_out:
+                        sold_skipped_count += 1
+                        print("   -> 売切のため除外")
+                        continue
+
+                    yahoo_sold, yahoo_best_info, has_match, is_diff_cat, used_kw = get_yahoo_fleamarket_data(
+                        title, detail_hint, image_url
+                    )
+
+                    if is_diff_cat or not has_match:
+                        unmatched_skipped_count += 1
+                        continue
+
+                    if yahoo_sold > 0:
+                        trefac_cheaper_by = yahoo_sold - buy_price
+                        if trefac_cheaper_by >= MIN_PRICE_DIFF:
+                            card_payload = {
+                                "title": title,
+                                "used_kw": used_kw,
+                                "buy_price": buy_price,
+                                "trefac_cheaper_by": trefac_cheaper_by,
+                                "yahoo_sold": yahoo_sold,
+                                "full_url": full_url,
+                                "yahoo_best_info": yahoo_best_info,
+                                "yahoo_search_url": build_yahoo_fleamarket_search_url(used_kw),
+                                "image_url": image_url,
+                            }
+                            profit_candidates.append((trefac_cheaper_by, card_payload))
+                            newly_notified_urls.add(full_url)
+                            status_mark = (
+                                "5個以上達成！"
+                                if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
+                                else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
+                            )
+                            print(
+                                f"   -> ★ {len(profit_candidates)}件目キャッチ！"
+                                f"（差額:{format_diff_str(trefac_cheaper_by)} / {status_mark}）"
+                            )
+
+                if stopped:
+                    break
 
             if stopped:
                 break
