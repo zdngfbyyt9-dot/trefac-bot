@@ -81,7 +81,7 @@ IGNORED_ATTR_AND_NOISE_WORDS = {
     "税込", "税抜", "円", "ポイント", "獲得", "詳細", "カートに入れる",
     # 状態・性別・サイズ（色・サイズは同一商品判定で無視）
     "メンズ", "レディース", "キッズ", "ユニセックス", "中古", "中古品", "美品", "新品", "未使用",
-    "xxs", "xs", "s", "m", "l", "xl", "xxl", "free", "f", "sale", "new", "size",
+    "xxs", "xs", "s", "m", "l", "xl", "xxl", "free", "f", "sale", "new", "size", "cm", "mm",
     # 色表記（色は無視して同一商品として扱う）
     "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
     "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー",
@@ -205,11 +205,15 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・同一商品抽出（色・サイズは無視、ノイズは完全除外）
+# テキスト整形・同一商品抽出（色・サイズは無視、サイズ表記を型番誤認しない）
 # ==============================================================================
 def strip_color_size_and_noise(text: str) -> str:
     s = UI_PHRASE_PATTERN.sub(" ", text or "")
-    s = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\(\s*[WL]?\d{1,3}(?:\.\d)?\s*\)", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b[WL]\d{1,3}\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b\d{2,3}(?:\.\d)?\s*(?:cm|mm)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:^|\s)\.\d+(?:\s*cm)?(?=\s|$)", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9.\-/]*", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"カラー\s*[:：]?\s*[^\s/]+", " ", s, flags=re.IGNORECASE)
 
     for w in IGNORED_ATTR_AND_NOISE_WORDS:
@@ -256,6 +260,8 @@ def tokenize_item_tokens(text: str) -> list:
         low = t.strip(".").lower()
         if len(low) < 2 or low in ignored_low or low in ALL_CATEGORY_WORDS:
             continue
+        if re.fullmatch(r"[wl]?\d{1,3}(?:\.\d)?", low):
+            continue
         if re.fullmatch(r"\d+(?:cm|mm|g|kg|ml|l|号)?", low):
             continue
         if re.fullmatch(r"\d{7,}", low):
@@ -266,12 +272,22 @@ def tokenize_item_tokens(text: str) -> list:
 
 
 def extract_product_codes(text: str) -> list:
+    """
+    本物の型番コードのみ抽出（W31や.5cmや2桁サイズ数字は型番として扱わない）
+    例: cm996ry2, if4215, bn-21fl-068
+    """
     src = strip_color_size_and_noise(text or "")
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9\-]*\b", src)
     codes = []
     for m in matches:
         c = m.strip(" -_").lower()
-        if len(c) < 3:
+        # w31 / l32 / s10 のようなウエスト・サイズ表記を除外
+        if re.fullmatch(r"[wl]\d{1,3}", c):
+            continue
+        # 数字だけの短いコード（例: 275, 31）は除外
+        if re.fullmatch(r"\d{1,4}", c):
+            continue
+        if len(c) < 4:
             continue
         if re.fullmatch(r"(?:19|20)\d{2}(?:ss|aw|fw)?", c):
             continue
@@ -463,17 +479,11 @@ def evaluate_same_item_match(
     codes: list,
     source_img_key: str,
 ) -> dict:
-    """
-    色・サイズは無視して「全く同じ商品」か判定する。
-    1. ジャンル不一致は除外
-    2. 型番コード一致 or 同一画像キー一致（最優先）
-    3. ブランド一致 + 同一ジャンル + モデル/特徴語一致
-    """
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
     cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
 
-    matched_codes = [c for c in codes if len(c) >= 3 and c.lower() in text_lower]
+    matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
     brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
     matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
 
@@ -522,7 +532,8 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     if matched_prices:
         med = calc_trimmed_median(matched_prices)
         best_price, best_url, mtype = best_match
-        return med, f"{best_url} （{best_price:,}円 / ✅{mtype}）", True, False
+        best_info = f"{best_url} （代表候補 {best_price:,}円 / 一致中央値 {med:,}円 / ✅{mtype}）"
+        return med, best_info, True, False
 
     return 0, "", False, False
 
@@ -672,7 +683,7 @@ def format_discord_card(
     lines = [
         f"{title}  🟢 同一商品一致 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: {ref_source}）",
-        f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
+        f"📊 一致中央値: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
     ]
     if yahoo_best_info:
