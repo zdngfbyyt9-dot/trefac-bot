@@ -18,7 +18,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定（5個見つけたら終了・型番/画像一致のみ）
+# 探索・達成条件・通知のパラメータ設定（5個見つけたら終了・精度と回収率のバランス）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -65,14 +65,22 @@ CATEGORY_GROUPS = {
     "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム", "ネクタイ", "蝶ネクタイ"],
 }
 
+ALL_CATEGORY_WORDS = {
+    w.lower() for words in CATEGORY_GROUPS.values() for w in words
+}
+
 FORBIDDEN_NON_MODEL_WORDS = {
-    "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製", "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製",
-    "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品", "カラー", "素材", "製造国", "状態", "サイズ",
-    "メンズ", "レディース", "キッズ", "ユニセックス", "特になし", "なし", "あり", "税込", "税抜", "円",
-    "シルク", "コットン", "綿", "ポリエステル", "ウール", "レザー", "革", "ナイロン",
+    "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製",
+    "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製", "タイ製", "台湾製",
+    "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品",
+    "カラー", "素材", "製造国", "状態", "サイズ", "参考サイズ", "実寸", "全長",
+    "メンズ", "レディース", "キッズ", "ユニセックス", "特になし", "なし", "あり",
+    "税込", "税抜", "円", "ポイント", "獲得", "詳細", "中古", "中古品", "美品", "新品", "未使用",
+    "シルク", "コットン", "綿", "ポリエステル", "ウール", "レザー", "革", "ナイロン", "レーヨン", "リネン",
     "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー", "グリーン",
     "アイテム説明", "ご購入時の注意点", "タグ表記サイズ", "計測サイズ", "カートに入れる",
-    "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ", "お気に入り", "店舗検索", "利用規約", "トレファク", "トレジャーファクトリー",
+    "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ", "お気に入り",
+    "店舗検索", "利用規約", "トレファク", "トレジャーファクトリー", "sale", "new", "size",
 }
 
 SOLD_OUT_PATTERN = re.compile(
@@ -190,7 +198,7 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・ジャンル/型番コード抽出（製造国・表ラベルを厳格除外）
+# テキスト整形・ジャンル/ブランド/型番コード/モデル特徴抽出
 # ==============================================================================
 def strip_forbidden_words(text: str) -> str:
     s = UI_PHRASE_PATTERN.sub(" ", text or "")
@@ -205,7 +213,6 @@ def strip_forbidden_words(text: str) -> str:
 
 def clean_search_keyword(title: str) -> str:
     kw = strip_forbidden_words(title or "")
-    kw = re.sub(r"\b(?:SALE|NEW)\b", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"[¥￥:：]", " ", kw)
@@ -231,6 +238,24 @@ def detect_category_group(text: str) -> str:
     return ""
 
 
+def tokenize_clean_tokens(text: str) -> list:
+    cleaned = strip_forbidden_words(text or "")
+    raw_tokens = re.findall(r"[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}", cleaned)
+    tokens = []
+    forbidden_low = {w.lower() for w in FORBIDDEN_NON_MODEL_WORDS}
+    for t in raw_tokens:
+        low = t.strip(".").lower()
+        if len(low) < 2 or low in forbidden_low or low in ALL_CATEGORY_WORDS:
+            continue
+        if re.fullmatch(r"\d+(?:cm|mm|g|kg|ml|l|号)?", low):
+            continue
+        if re.fullmatch(r"\d{7,}", low):
+            continue
+        if low not in tokens:
+            tokens.append(low)
+    return tokens
+
+
 def extract_product_codes(text: str) -> list:
     src = strip_forbidden_words(text or "")
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9\-]*\b", src)
@@ -246,12 +271,47 @@ def extract_product_codes(text: str) -> list:
     return codes[:5]
 
 
+def extract_brand_and_model_tokens(source_title: str, detail_hint: str = "") -> tuple:
+    title_toks = tokenize_clean_tokens(source_title)
+    detail_toks = tokenize_clean_tokens(detail_hint)
+
+    if len(title_toks) >= 2 and re.fullmatch(r"[a-z]{2,}", title_toks[0]) and re.fullmatch(r"[a-z]{2,}", title_toks[1]):
+        brand = f"{title_toks[0]} {title_toks[1]}"
+        model_tokens = [t for t in title_toks[2:] if len(t) >= 2]
+    else:
+        brand = title_toks[0] if title_toks else ""
+        model_tokens = [t for t in title_toks[1:] if t != brand and len(t) >= 2]
+
+    for dt in detail_toks:
+        if dt != brand and dt not in brand.split() and dt not in model_tokens and len(dt) >= 3 and len(model_tokens) < 5:
+            model_tokens.append(dt)
+
+    return brand, model_tokens[:5]
+
+
 def build_search_keyword(base_title: str, detail_hint: str = "") -> str:
     codes = extract_product_codes(f"{base_title} {detail_hint}")
-    cleaned = clean_search_keyword(base_title)
-    if codes and codes[0].lower() not in cleaned.lower():
-        return f"{cleaned} {codes[0]}".strip()[:45]
-    return cleaned[:45]
+    brand, model_tokens = extract_brand_and_model_tokens(base_title, detail_hint)
+    cat = detect_category_group(f"{base_title} {detail_hint}")
+    cat_word = CATEGORY_GROUPS[cat][0] if cat and CATEGORY_GROUPS.get(cat) else ""
+
+    parts = []
+    if brand:
+        parts.append(brand)
+    if codes:
+        parts.append(codes[0])
+    for m in model_tokens[:2]:
+        if m.lower() not in " ".join(parts).lower():
+            parts.append(m)
+            if len(parts) >= 3:
+                break
+    if cat_word and cat_word.lower() not in " ".join(parts).lower() and len(parts) < 4:
+        parts.append(cat_word)
+
+    kw = clean_search_keyword(" ".join(parts))
+    if not kw:
+        kw = clean_search_keyword(base_title)
+    return kw[:45]
 
 
 def build_mercari_search_url(keyword: str) -> str:
@@ -285,7 +345,6 @@ def is_trefac_sold_out(text: str, soup=None) -> bool:
 def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
     image_url = ""
     hints = []
-    sold_out = False
 
     elem_text = " ".join(item_element.get_text(" ").split())
     if is_trefac_sold_out(elem_text):
@@ -332,10 +391,10 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
     except Exception as e:
         print(f"   -> 詳細ページ取得エラー ({item_page_url}): {e}")
 
-    return image_url, " ".join(hints[:10]), sold_out
+    return image_url, " ".join(hints[:10]), False
 
 
-def extract_yahoo_items_from_html(html_text: str) -> tuple:
+def extract_yahoo_items_from_html(html_text: str) -> list:
     soup = BeautifulSoup(html_text, "html.parser")
     items = []
     seen_urls = set()
@@ -381,50 +440,93 @@ def calc_trimmed_median(prices: list) -> int:
     return prices[len(prices) // 2]
 
 
-def evaluate_code_or_image_match(text_lower: str, img_key: str, source_cat: str, codes: list, source_img_key: str) -> dict:
-    """型番コード一致、または同一画像キー一致のみを採用（ジャンル不一致は除外）"""
+def evaluate_strict_or_rescued_match(
+    text_lower: str,
+    img_key: str,
+    source_cat: str,
+    brand: str,
+    model_tokens: list,
+    codes: list,
+    source_img_key: str,
+) -> dict:
+    """
+    1. ジャンル不一致は除外
+    2. 型番コード一致 or 同一画像キー一致（最優先）
+    3. それ以外は ブランド一致 + 同一ジャンル + 有効モデル/特徴語一致（救済）
+    """
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
+    cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
 
     matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
+    brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
+    matched_models = [m for m in model_tokens if len(m) >= 3 and m.lower() in text_lower]
+
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
+    rescued_model_match = bool(not cat_mismatch and cat_match and brand_match and len(matched_models) >= 1)
 
-    matched = bool(code_match or image_match)
+    matched = bool(code_match or image_match or rescued_model_match)
+
+    if code_match:
+        match_type = f"型番一致({','.join(matched_codes[:2])})"
+    elif image_match:
+        match_type = "画像キー一致"
+    elif rescued_model_match:
+        match_type = f"ブランド+ジャンル+モデル一致({','.join(matched_models[:2])})"
+    else:
+        match_type = ""
+
     return {
         "cand_cat": cand_cat,
         "cat_mismatch": cat_mismatch,
+        "cat_match": cat_match,
+        "brand_match": brand_match,
         "matched_codes": matched_codes,
+        "matched_models": matched_models,
         "code_match": code_match,
         "image_match": image_match,
+        "rescued_model_match": rescued_model_match,
         "matched": matched,
+        "match_type": match_type,
     }
 
 
 def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint: str, source_image_url: str) -> tuple:
     codes = extract_product_codes(f"{source_title} {detail_hint}")
+    brand, model_tokens = extract_brand_and_model_tokens(source_title, detail_hint)
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
     source_img_key = normalize_image_key(source_image_url)
 
-    matched_prices = []
-    best_match = None
+    priority_prices = []
+    rescued_prices = []
+    best_priority = None
+    best_rescued = None
 
     for price, url, text_lower, img_key in yahoo_items:
-        ev = evaluate_code_or_image_match(text_lower, img_key, source_cat, codes, source_img_key)
-        if ev["matched"]:
-            matched_prices.append(price)
-            if best_match is None:
-                best_match = (price, url, ev)
+        ev = evaluate_strict_or_rescued_match(
+            text_lower, img_key, source_cat, brand, model_tokens, codes, source_img_key
+        )
+        if not ev["matched"]:
+            continue
+        if ev["code_match"] or ev["image_match"]:
+            priority_prices.append(price)
+            if best_priority is None:
+                best_priority = (price, url, ev["match_type"])
+        elif ev["rescued_model_match"]:
+            rescued_prices.append(price)
+            if best_rescued is None:
+                best_rescued = (price, url, ev["match_type"])
 
-    med = calc_trimmed_median(matched_prices)
-    if best_match:
-        best_price, best_url, ev = best_match
-        if ev["code_match"]:
-            reason = f"✅型番一致({','.join(ev['matched_codes'][:2])})"
-        else:
-            reason = "✅画像一致"
-        best_info = f"{best_url} （{best_price:,}円 / {reason}）"
-        return med, best_info, True, False
+    if priority_prices:
+        med = calc_trimmed_median(priority_prices)
+        best_price, best_url, mtype = best_priority
+        return med, f"{best_url} （{best_price:,}円 / ✅{mtype}）", True, False
+
+    if rescued_prices:
+        med = calc_trimmed_median(rescued_prices)
+        best_price, best_url, mtype = best_rescued
+        return med, f"{best_url} （{best_price:,}円 / 🟦{mtype}）", True, False
 
     return 0, "", False, False
 
@@ -572,7 +674,7 @@ def format_discord_card(
     diff_text = format_diff_str(trefac_cheaper_by)
 
     lines = [
-        f"{title}  🟢 型番/画像一致 {tag}".strip(),
+        f"{title}  🟢 一致確定 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: {ref_source}）",
         f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
@@ -628,7 +730,7 @@ def main() -> None:
         f"調査済ページ: {len(checked_pages)}ページ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
-    print(f"終了条件: 型番または画像一致の2,000円以上候補が {MIN_PROFIT_ITEMS_FOUND}件 見つかったら終了")
+    print(f"終了条件: 2,000円以上候補が {MIN_PROFIT_ITEMS_FOUND}件 見つかったら即終了（ノイズ除外・型番/画像優先＋モデル救済）")
 
     profit_candidates = []
     newly_notified_urls = set()
@@ -822,7 +924,7 @@ def main() -> None:
 
     print(
         f"集計完了: 新規調査={new_checked_count}件 / 売切除外={sold_skipped_count}件 / "
-        f"10,000円超除外={over_budget_count}件 / 型番・画像不一致除外={unmatched_skipped_count}件 / "
+        f"10,000円超除外={over_budget_count}件 / 一致除外={unmatched_skipped_count}件 / "
         f"2000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
         f"5個達成={is_goal_reached(len(profit_candidates))}"
     )
