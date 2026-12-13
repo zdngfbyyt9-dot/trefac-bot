@@ -19,22 +19,22 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定（最適バランス）
+# 探索・達成条件・通知のパラメータ設定（10件安定確保・精度重視）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
 
-MIN_NEW_ITEMS_TO_CHECK = 100        # 新しく調査する商品の最低数（100個以上）
-MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の最低発見数（10個以上）
+MIN_NEW_ITEMS_TO_CHECK = 180        # 新しく調査する商品の目標数（180個以上）
+MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の目標発見数（10個以上）
 
-INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
+INITIAL_MAX_PAGE = 300              # 最初の探索ページ上限
 PAGE_EXPAND_STEP = 150              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 1000            # 探索ページ上限の最大値
-MAX_CONSECUTIVE_ZERO_PAGES = 80     # 連続で新規調査0件のページが続いたら打ち切る閾値
+MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
+MAX_CONSECUTIVE_ZERO_PAGES = 160    # 連続で新規調査0件のページが続いたら打ち切る閾値
 MAX_EMPTY_ROUNDS_RESET = 2          # リセット許容回数
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
-MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数
+MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（10件以上しっかり送る）
 
 REQUIRE_TRUE_MODEL_OR_CODE = True
 
@@ -260,21 +260,30 @@ def extract_product_codes(text: str) -> list:
 
 
 def extract_brand_and_model(source_title: str, detail_text: str = "") -> tuple:
+    """ブランド語・固有モデル名・型番コードを厳密に分離"""
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
     detail_tokens = tokenize_clean(detail_text, exclude_category_words=True)
 
-    brand_token = title_tokens[0] if title_tokens else ""
-    model_tokens = [t for t in title_tokens[1:] if t != brand_token and len(t) >= 2]
+    # 2語以上の英単語ブランド（例: ralph lauren, giuseppe zanotti, new balance）を考慮
+    if len(title_tokens) >= 2 and re.fullmatch(r"[a-z]{2,}", title_tokens[0]) and re.fullmatch(r"[a-z]{2,}", title_tokens[1]):
+        two_word_brand = f"{title_tokens[0]} {title_tokens[1]}"
+        brand_token = two_word_brand
+        model_tokens = [t for t in title_tokens[2:] if len(t) >= 2]
+    else:
+        brand_token = title_tokens[0] if title_tokens else ""
+        model_tokens = [t for t in title_tokens[1:] if t != brand_token and len(t) >= 2]
+
     codes = extract_product_codes(f"{source_title} {detail_text}")
 
     for dt in detail_tokens:
-        if dt != brand_token and dt not in model_tokens and len(dt) >= 3 and len(model_tokens) < 6:
+        if dt != brand_token and dt not in brand_token.split() and dt not in model_tokens and len(dt) >= 3 and len(model_tokens) < 6:
             model_tokens.append(dt)
 
     return brand_token, model_tokens[:6], codes
 
 
 def build_strict_search_keyword(base_title: str, detail_hint: str = "") -> str:
+    """ブランドだけでなく、型番・固有モデル名・ジャンル語を必ず混ぜた検索語を作る"""
     brand, models, codes = extract_brand_and_model(base_title, detail_hint)
     cat = detect_category_group(f"{base_title} {detail_hint}")
     cat_word = CATEGORY_GROUPS[cat][0] if cat and CATEGORY_GROUPS.get(cat) else ""
@@ -284,16 +293,16 @@ def build_strict_search_keyword(base_title: str, detail_hint: str = "") -> str:
         parts.append(brand)
 
     for c in codes[:1]:
-        if c.lower() not in [p.lower() for p in parts]:
+        if c.lower() not in " ".join(parts).lower():
             parts.append(c)
 
     for m in models[:2]:
-        if m.lower() not in [p.lower() for p in parts]:
+        if m.lower() not in " ".join(parts).lower():
             parts.append(m)
             if len(parts) >= 3:
                 break
 
-    if cat_word and cat_word.lower() not in [p.lower() for p in parts] and len(parts) < 3:
+    if cat_word and cat_word.lower() not in " ".join(parts).lower():
         parts.append(cat_word)
 
     kw = " ".join(parts).strip()
@@ -353,21 +362,20 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
                         if src:
                             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
-            for el in soup.select("h1, h2, .item_name, .goods_name, .detail_title, .model_num, .item_code"):
+            for el in soup.select("h1, h2, .item_name, .goods_name, .detail_title, .model_num, .item_code, .item_spec, .item_info, table"):
                 txt = " ".join(el.get_text(" ").split())
                 txt = UI_PHRASE_PATTERN.sub(" ", txt).strip()
-                if 2 <= len(txt) <= 100 and txt not in hints:
+                if 2 <= len(txt) <= 180 and txt not in hints:
                     hints.append(txt)
 
-            spec_el = soup.select_one(".item_spec, .item_info, table")
-            spec_text = " ".join(spec_el.get_text(" ").split()) if spec_el else ""
-            for code in extract_product_codes(f"{' '.join(hints)} {spec_text}"):
+            full_clean = " ".join(soup.get_text(" ").split())
+            for code in extract_product_codes(full_clean):
                 if code not in hints:
                     hints.append(code)
     except Exception as e:
         print(f"   -> 詳細ページ取得エラー ({item_page_url}): {e}")
 
-    return image_url, " ".join(hints[:8])
+    return image_url, " ".join(hints[:10])
 
 
 def extract_yahoo_items_from_html(html_text: str) -> tuple:
@@ -436,6 +444,7 @@ def calc_upper_band_price(prices: list) -> int:
 
 
 def evaluate_item_match(text_lower: str, source_cat: str, brand: str, model_tokens: list, codes: list) -> dict:
+    """型番コード一致またはブランド一致＋固有モデル名一致を厳密に判定"""
     cand_cat = detect_category_group(text_lower)
     cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
@@ -552,13 +561,16 @@ def find_best_matching_yahoo_item(yahoo_items: list, target_median: int, source_
 def extract_mercari_prices_from_page(page) -> list:
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=3000)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=5000)
+        page.wait_for_timeout(1000)
     except Exception:
         pass
 
     blocks = page.evaluate("""() => {
-        const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"]'));
-        return els.slice(0, 60).map(el => el.innerText || '');
+        const els = Array.from(document.querySelectorAll('li[data-testid="item-cell"], a[href*="/item/"], [data-testid="search-result"] a'));
+        const texts = els.slice(0, 80).map(el => el.innerText || '');
+        if (texts.length > 0) return texts;
+        return [document.body ? document.body.innerText : ''];
     }""")
 
     for block in blocks:
@@ -629,9 +641,9 @@ def get_mercari_sold_price_playwright(mercari_page, keyword: str) -> int:
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        resp = mercari_page.goto(url, wait_until="networkidle", timeout=18000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(600)
+        mercari_page.wait_for_timeout(800)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
