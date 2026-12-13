@@ -143,19 +143,6 @@ def save_url_set(url_set: set, filepath: str, cap: int = 30000) -> None:
         print(f"履歴ファイルの保存エラー（{filepath}）: {e}")
 
 
-def load_checked_pages(filepath: str = CHECKED_PAGES_FILE) -> set:
-    if not os.path.exists(filepath):
-        return set()
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return {int(p) for p in data if int(p) >= 1}
-    except Exception as e:
-        print(f"調査済ページ履歴の読み込みエラー: {e}")
-    return set()
-
-
 def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> None:
     try:
         trimmed = sorted(page_set)
@@ -648,11 +635,10 @@ def main() -> None:
     start_time = time.monotonic()
     notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
     checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
-    checked_pages = load_checked_pages()
 
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
-        f"調査済ページ: {len(checked_pages)}ページ"
+        f"開始: 1ページ目から上から1個ずつ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
@@ -678,9 +664,6 @@ def main() -> None:
             print(f"{stop_reason}したため探索を終了します")
             stopped = True
             break
-
-        if page in checked_pages:
-            continue
 
         page_url = build_page_url(BASE_TARGET_URL, page)
         try:
@@ -790,8 +773,7 @@ def main() -> None:
     ]
 
     if newly_checked_pages:
-        checked_pages.update(newly_checked_pages)
-        save_checked_pages(checked_pages)
+        save_checked_pages(newly_checked_pages)
 
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
