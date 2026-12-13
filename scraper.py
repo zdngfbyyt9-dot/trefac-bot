@@ -18,7 +18,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定（5個見つけたら終了・型番/画像一致）
+# 探索・達成条件・通知のパラメータ設定（5個見つけたら終了・型番/画像一致のみ）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -35,7 +35,7 @@ MAX_EMPTY_ROUNDS_RESET = 5          # 5個達成まで粘るためのリセッ�
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
 
 # ==============================================================================
-# HTTPヘッダ・辞書定義
+# HTTPヘッダ・除外ワード定義
 # ==============================================================================
 HEADERS = {
     "User-Agent": (
@@ -62,11 +62,26 @@ CATEGORY_GROUPS = {
     "knit": ["ニット", "セーター"],
     "tops": ["シャツ", "ブラウス", "スウェット", "トレーナー", "tシャツ", "カットソー", "ポロシャツ"],
     "bottoms": ["パンツ", "ジーンズ", "デニム", "スラックス", "チノ", "スカート", "ワンピース", "サロペット", "オールインワン"],
-    "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム"],
+    "accessory": ["イヤリング", "ピアス", "ネックレス", "リング", "指輪", "ブレスレット", "バングル", "ブローチ", "チャーム", "ネクタイ", "蝶ネクタイ"],
 }
 
+FORBIDDEN_NON_MODEL_WORDS = {
+    "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製", "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製",
+    "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品", "カラー", "素材", "製造国", "状態", "サイズ",
+    "メンズ", "レディース", "キッズ", "ユニセックス", "特になし", "なし", "あり", "税込", "税抜", "円",
+    "シルク", "コットン", "綿", "ポリエステル", "ウール", "レザー", "革", "ナイロン",
+    "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー", "グリーン",
+    "アイテム説明", "ご購入時の注意点", "タグ表記サイズ", "計測サイズ", "カートに入れる",
+    "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ", "お気に入り", "店舗検索", "利用規約", "トレファク", "トレジャーファクトリー",
+}
+
+SOLD_OUT_PATTERN = re.compile(
+    r"(?:\bSOLD\b|売約済|売り切れ|売切れ|在庫なし|販売終了|SOLD\s*OUT)",
+    re.IGNORECASE,
+)
+
 UI_PHRASE_PATTERN = re.compile(
-    r"(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー)"
+    r"(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー|アイテム説明|ご購入時の注意点|タグ表記サイズ|計測サイズ|カートに入れる)"
 )
 
 
@@ -90,7 +105,9 @@ def normalize_image_key(img_url: str) -> str:
     parsed = urllib.parse.urlparse(u)
     path = parsed.path.lower().rstrip("/")
     filename = path.split("/")[-1] if "/" in path else path
-    filename = re.sub(r"_(?:thumb|small|medium|large|\d+x\d+)(?=\.[a-z0-9]+$)", "", filename)
+    if not filename or filename.startswith("noimage") or filename.startswith("blank"):
+        return ""
+    filename = re.sub(r"_(?:thumb|small|medium|large|\d+x\d+|w\d+)(?=\.[a-z0-9]+$)", "", filename)
     return filename
 
 
@@ -173,13 +190,22 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・ジャンル/型番コード抽出
+# テキスト整形・ジャンル/型番コード抽出（製造国・表ラベルを厳格除外）
 # ==============================================================================
+def strip_forbidden_words(text: str) -> str:
+    s = UI_PHRASE_PATTERN.sub(" ", text or "")
+    for w in FORBIDDEN_NON_MODEL_WORDS:
+        if re.fullmatch(r"[A-Za-z]+", w):
+            s = re.sub(rf"\b{re.escape(w)}\b", " ", s, flags=re.IGNORECASE)
+        else:
+            s = s.replace(w, " ")
+    s = re.sub(r"\s+", " ", s).strip(" .:-")
+    return s
+
+
 def clean_search_keyword(title: str) -> str:
-    kw = title or ""
-    kw = UI_PHRASE_PATTERN.sub(" ", kw)
+    kw = strip_forbidden_words(title or "")
     kw = re.sub(r"\b(?:SALE|NEW)\b", " ", kw, flags=re.IGNORECASE)
-    kw = re.sub(r"(?:レディース|メンズ|キッズ|ユニセックス)", " ", kw)
     kw = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
     kw = re.sub(r"[¥￥:：]", " ", kw)
@@ -206,12 +232,12 @@ def detect_category_group(text: str) -> str:
 
 
 def extract_product_codes(text: str) -> list:
-    src = text or ""
+    src = strip_forbidden_words(text or "")
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9\-]*\b", src)
     codes = []
     for m in matches:
         c = m.strip(" -_").lower()
-        if len(c) < 4 or UI_PHRASE_PATTERN.search(c):
+        if len(c) < 4:
             continue
         if re.fullmatch(r"(?:19|20)\d{2}(?:ss|aw|fw)?", c):
             continue
@@ -245,11 +271,25 @@ def build_yahoo_fleamarket_search_url(keyword: str) -> str:
 
 
 # ==============================================================================
-# トレファク商品詳細・相場取得
+# トレファク商品詳細・売り切れ判定・相場取得
 # ==============================================================================
+def is_trefac_sold_out(text: str, soup=None) -> bool:
+    if SOLD_OUT_PATTERN.search(text or ""):
+        return True
+    if soup is not None:
+        if soup.select_one(".soldout, .sold_out, .is-soldout, [class*='soldout'], [class*='sold-out']"):
+            return True
+    return False
+
+
 def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
     image_url = ""
     hints = []
+    sold_out = False
+
+    elem_text = " ".join(item_element.get_text(" ").split())
+    if is_trefac_sold_out(elem_text):
+        return "", "", True
 
     img = item_element.select_one("img")
     if not img and item_element.parent:
@@ -267,25 +307,32 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
             for tag in soup.select("header, footer, nav, script, style, noscript"):
                 tag.decompose()
 
-            if not image_url:
+            body_text = " ".join(soup.get_text(" ").split())
+            if is_trefac_sold_out(body_text, soup):
+                return "", "", True
+
+            main_img = soup.select_one(".item_photo img, .goods_photo img, .detail_img img, img[src*='/image/item/']")
+            if main_img:
+                src = main_img.get("data-src") or main_img.get("src") or ""
+                if src and not src.startswith("data:"):
+                    image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
+            elif not image_url:
                 og = soup.select_one('meta[property="og:image"]')
                 if og and og.get("content"):
                     image_url = og["content"]
 
-            for el in soup.select("h1, h2, .item_name, .goods_name, .detail_title, .model_num, .item_code, .item_spec, .item_info, table"):
-                txt = " ".join(el.get_text(" ").split())
-                txt = UI_PHRASE_PATTERN.sub(" ", txt).strip()
-                if 2 <= len(txt) <= 180 and txt not in hints:
+            for el in soup.select("h1, h2, .item_name, .goods_name, .detail_title, .model_num, .item_code"):
+                txt = strip_forbidden_words(" ".join(el.get_text(" ").split()))
+                if 2 <= len(txt) <= 120 and txt not in hints:
                     hints.append(txt)
 
-            full_clean = " ".join(soup.get_text(" ").split())
-            for code in extract_product_codes(full_clean):
+            for code in extract_product_codes(body_text):
                 if code not in hints:
                     hints.append(code)
     except Exception as e:
         print(f"   -> 詳細ページ取得エラー ({item_page_url}): {e}")
 
-    return image_url, " ".join(hints[:10])
+    return image_url, " ".join(hints[:10]), sold_out
 
 
 def extract_yahoo_items_from_html(html_text: str) -> tuple:
@@ -318,15 +365,7 @@ def extract_yahoo_items_from_html(html_text: str) -> tuple:
             seen_urls.add(full_url)
             items.append((val, full_url, text.lower(), img_key))
 
-    fallback_prices = []
-    for el in soup.select(".Price__value"):
-        m = re.search(r"([\d,]+)\s*円", el.get_text())
-        if m:
-            val = int(m.group(1).replace(",", ""))
-            if 500 <= val <= 300000:
-                fallback_prices.append(val)
-
-    return items, fallback_prices
+    return items
 
 
 def calc_trimmed_median(prices: list) -> int:
@@ -343,7 +382,7 @@ def calc_trimmed_median(prices: list) -> int:
 
 
 def evaluate_code_or_image_match(text_lower: str, img_key: str, source_cat: str, codes: list, source_img_key: str) -> dict:
-    """型番コード一致、または同一画像一致のみを採用"""
+    """型番コード一致、または同一画像キー一致のみを採用（ジャンル不一致は除外）"""
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
 
@@ -426,10 +465,10 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         if res.status_code != 200:
-            print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, trimmed_med=0")
+            print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
 
-        yahoo_items, _ = extract_yahoo_items_from_html(res.text)
+        yahoo_items = extract_yahoo_items_from_html(res.text)
         med, best_info, has_match, is_diff_cat = evaluate_yahoo_candidates(
             yahoo_items, base_title, detail_hint, source_image_url
         )
@@ -476,6 +515,8 @@ def extract_price_and_title(item, full_url: str) -> tuple:
     img_alt = (img.get("alt") or "").strip() if img else ""
 
     for txt in candidates:
+        if is_trefac_sold_out(txt):
+            return None, ""
         m = re.search(r"(?:¥|￥)?\s*([\d,]{3,6})\s*(?:円|税込)?", txt)
         if not m:
             continue
@@ -484,9 +525,8 @@ def extract_price_and_title(item, full_url: str) -> tuple:
             continue
 
         before_price = txt.split(m.group(0))[0].strip()
-        before_price = UI_PHRASE_PATTERN.sub(" ", before_price).strip()
-        before_price = re.sub(r"\s+", " ", before_price).strip(" .:-")
-        title = before_price[:50] or UI_PHRASE_PATTERN.sub(" ", img_alt).strip()[:50]
+        before_price = clean_search_keyword(before_price)
+        title = before_price[:50] or clean_search_keyword(img_alt)[:50]
         if title:
             return val, title
 
@@ -598,6 +638,7 @@ def main() -> None:
 
     new_checked_count = 0
     over_budget_count = 0
+    sold_skipped_count = 0
     unmatched_skipped_count = 0
     consecutive_zero_new_pages = 0
     stop_due_to_stagnation = False
@@ -706,7 +747,11 @@ def main() -> None:
                         page_new_items += 1
                         newly_checked_urls.add(full_url)
 
-                        image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
+                        image_url, detail_hint, sold_out = fetch_trefac_detail_info(item, full_url)
+                        if sold_out:
+                            sold_skipped_count += 1
+                            continue
+
                         kw = build_search_keyword(title, detail_hint)
 
                         mercari_sold = get_mercari_sold_price_playwright(mercari_page, kw)
@@ -776,9 +821,10 @@ def main() -> None:
         save_url_set(checked_urls, CHECKED_URLS_FILE, cap=20000)
 
     print(
-        f"集計完了: 新規調査={new_checked_count}件 / 10,000円超除外={over_budget_count}件 / "
-        f"型番・画像不一致除外={unmatched_skipped_count}件 / 2000円以上発見={len(profit_candidates)}件 / "
-        f"通知送信数={len(hits)}件 / 5個達成={is_goal_reached(len(profit_candidates))}"
+        f"集計完了: 新規調査={new_checked_count}件 / 売切除外={sold_skipped_count}件 / "
+        f"10,000円超除外={over_budget_count}件 / 型番・画像不一致除外={unmatched_skipped_count}件 / "
+        f"2000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
+        f"5個達成={is_goal_reached(len(profit_candidates))}"
     )
 
     if hits:
