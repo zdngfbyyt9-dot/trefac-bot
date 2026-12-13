@@ -38,13 +38,13 @@ MIN_PROFIT_ITEMS_FOUND = 5          # 5個見つかったら即終了
 MAX_NOTIFY_ITEMS = 5                # Discordに送る最大件数（5個）
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）で必ず終了
-MAX_NEW_CHECKS_PER_RUN = 120        # 1回の実行で新規調査する上限件数
+MAX_NEW_CHECKS_PER_RUN = 180        # 1回の実行で新規調査する上限件数
 
 INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
 PAGE_EXPAND_STEP = 250              # ページが尽きたときに増やすページ数
 MAX_EXPANDED_PAGE = 2500            # 探索ページ上限の最大値
 MAX_EMPTY_ROUNDS_RESET = 20         # 5個達成を目指して再探索するリセット上限
-SLEEP_SEC = 0.15                    # リクエスト間の待機秒数
+SLEEP_SEC = 0.05                    # リクエスト間の待機秒数
 
 # ==============================================================================
 # HTTPヘッダ・除外/無視ワード定義（色・サイズは無視、ノイズ/原産国/表ラベル除外）
@@ -215,7 +215,7 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・同一商品抽出（色・サイズは無視、サイズ表記を型番誤認しない）
+# テキスト整形・同一商品抽出（色・サイズは無視、ブランド語をモデル語に混ぜない）
 # ==============================================================================
 def strip_color_size_and_noise(text: str) -> str:
     s = UI_PHRASE_PATTERN.sub(" ", text or "")
@@ -304,15 +304,22 @@ def extract_brand_and_model_tokens(source_title: str, detail_hint: str = "") -> 
     title_toks = tokenize_item_tokens(source_title)
     detail_toks = tokenize_item_tokens(detail_hint)
 
-    if len(title_toks) >= 2 and re.fullmatch(r"[a-z]{2,}", title_toks[0]) and re.fullmatch(r"[a-z]{2,}", title_toks[1]):
+    brand_parts = []
+    if len(title_toks) >= 3 and re.fullmatch(r"[a-z]{2,}", title_toks[0]) and title_toks[1] in {"des", "de", "la", "du", "and", "&"} and re.fullmatch(r"[a-z]{2,}", title_toks[2]):
+        brand = f"{title_toks[0]} {title_toks[1]} {title_toks[2]}"
+        brand_parts = [title_toks[0], title_toks[1], title_toks[2]]
+        model_tokens = [t for t in title_toks[3:] if len(t) >= 2 and t not in brand_parts]
+    elif len(title_toks) >= 2 and re.fullmatch(r"[a-z]{2,}", title_toks[0]) and re.fullmatch(r"[a-z]{2,}", title_toks[1]):
         brand = f"{title_toks[0]} {title_toks[1]}"
-        model_tokens = [t for t in title_toks[2:] if len(t) >= 2]
+        brand_parts = [title_toks[0], title_toks[1]]
+        model_tokens = [t for t in title_toks[2:] if len(t) >= 2 and t not in brand_parts]
     else:
         brand = title_toks[0] if title_toks else ""
-        model_tokens = [t for t in title_toks[1:] if t != brand and len(t) >= 2]
+        brand_parts = [brand] if brand else []
+        model_tokens = [t for t in title_toks[1:] if len(t) >= 2 and t not in brand_parts]
 
     for dt in detail_toks:
-        if dt != brand and dt not in brand.split() and dt not in model_tokens and len(dt) >= 2 and len(model_tokens) < 5:
+        if dt not in brand_parts and dt not in model_tokens and len(dt) >= 2 and len(model_tokens) < 5:
             model_tokens.append(dt)
 
     return brand, model_tokens[:5]
@@ -394,7 +401,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
-        res = requests.get(item_page_url, headers=HEADERS, timeout=10)
+        res = requests.get(item_page_url, headers=HEADERS, timeout=7)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
             for tag in soup.select("header, footer, nav, script, style, noscript"):
@@ -545,8 +552,8 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
 def extract_mercari_prices_from_page(page) -> list:
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=3500)
-        page.wait_for_timeout(600)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=2000)
+        page.wait_for_timeout(300)
     except Exception:
         pass
 
@@ -576,7 +583,7 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         return 0, "", False, False, kw
 
     try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
+        res = requests.get(url, headers=HEADERS, timeout=7)
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
@@ -601,9 +608,8 @@ def get_mercari_sold_price_playwright(mercari_page, keyword: str) -> int:
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=12000)
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=8000)
         status = resp.status if resp else 0
-        mercari_page.wait_for_timeout(500)
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
         print(f"   -> mercari(sold) status={status}, hits={len(prices)}, trimmed_med={med}")
@@ -719,7 +725,7 @@ def send_discord_hits(hits: list) -> None:
             print(f"Discord通知 [{idx}] status={res.status_code}")
             if res.status_code >= 400:
                 print(f"Discord通知エラー本文: {res.text[:300]}")
-            time.sleep(0.3)
+            time.sleep(0.2)
         except Exception as e:
             print(f"Discord通知送信例外: {e}")
 
@@ -816,7 +822,7 @@ def main() -> None:
 
                     page_url = build_page_url(BASE_TARGET_URL, page)
                     try:
-                        res = requests.get(page_url, headers=HEADERS, timeout=10)
+                        res = requests.get(page_url, headers=HEADERS, timeout=7)
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         newly_checked_pages.add(page)
@@ -879,14 +885,12 @@ def main() -> None:
                             print("   -> 売切のため除外")
                             continue
 
-                        kw = build_search_keyword(title, detail_hint)
-
-                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, kw)
-                        time.sleep(SLEEP_SEC)
-
                         yahoo_sold, yahoo_best_info, has_match, is_diff_cat, used_kw = get_yahoo_fleamarket_data(
                             title, detail_hint, image_url
                         )
+                        time.sleep(SLEEP_SEC)
+
+                        mercari_sold = get_mercari_sold_price_playwright(mercari_page, used_kw)
                         time.sleep(SLEEP_SEC)
 
                         if is_diff_cat or not has_match:
