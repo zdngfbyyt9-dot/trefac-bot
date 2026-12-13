@@ -28,24 +28,24 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・安全終了ガードのパラメータ設定（1ページ目開始・5個以上収集）
+# 探索・達成条件・安全終了ガードのパラメータ設定（5個以上を最優先で確保）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
 
-MIN_PROFIT_ITEMS_FOUND = 5          # 最低ライン目安（5個以上を狙う）
-MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数（5個以上対応）
+MIN_PROFIT_ITEMS_FOUND = 5          # 5個以上を目標ライン
+MAX_NOTIFY_ITEMS = 15               # Discordに送る最大件数
 
-MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）で必ず終了
-MAX_NEW_CHECKS_PER_RUN = 240        # 1回の実行で新規調査する上限件数
+MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
+MAX_NEW_CHECKS_PER_RUN = 2500       # 時間いっぱいまで調査できるよう上限を引き上げ
 
 START_PAGE = 1                      # 毎回1ページ目から開始
-INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 200              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
-MAX_EMPTY_ROUNDS_RESET = 20         # 5個以上を目指して再探索するリセット上限
-SLEEP_SEC = 0.02                    # リクエスト間の待機秒数
+INITIAL_MAX_PAGE = 300              # 最初の探索ページ上限
+PAGE_EXPAND_STEP = 300              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 1500            # 探索ページ上限の最大値
+MAX_EMPTY_ROUNDS_RESET = 100        # 5個未満なら何度も1ページ目から再探索
+SLEEP_SEC = 0.0                     # 待機なしでテンポ優先
 
 # ==============================================================================
 # HTTPヘッダ・除外/無視ワード定義（色・サイズは無視、ノイズ/原産国/表ラベル除外）
@@ -387,7 +387,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
-        res = requests.get(item_page_url, headers=HEADERS, timeout=5)
+        res = requests.get(item_page_url, headers=HEADERS, timeout=3.5)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
             for tag in soup.select("header, footer, nav, script, style, noscript"):
@@ -541,8 +541,7 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
 def extract_mercari_prices_from_page(page) -> list:
     prices = []
     try:
-        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=1200)
-        page.wait_for_timeout(150)
+        page.wait_for_selector('a[href*="/item/"], [data-testid="item-cell"]', timeout=400)
     except Exception:
         pass
 
@@ -572,7 +571,7 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         return 0, "", False, False, kw
 
     try:
-        res = requests.get(url, headers=HEADERS, timeout=5)
+        res = requests.get(url, headers=HEADERS, timeout=3.5)
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
@@ -597,7 +596,7 @@ def get_mercari_sold_price_playwright(mercari_page, keyword: str) -> int:
         print("   -> mercari(sold) status=skip, hits=0, trimmed_med=0")
         return 0
     try:
-        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=6000)
+        resp = mercari_page.goto(url, wait_until="domcontentloaded", timeout=2500)
         status = resp.status if resp else 0
         prices = extract_mercari_prices_from_page(mercari_page)
         med = calc_trimmed_median(prices)
@@ -717,13 +716,13 @@ def send_discord_hits(hits: list) -> None:
             print(f"Discord通知 [{idx}] status={res.status_code}")
             if res.status_code >= 400:
                 print(f"Discord通知エラー本文: {res.text[:300]}")
-            time.sleep(0.2)
+            time.sleep(0.15)
         except Exception as e:
             print(f"Discord通知送信例外: {e}")
 
 
 # ==============================================================================
-# 完了判定（5個以上を拾う・時間/新規調査数の安全上限で必ず終了）
+# 完了判定（5個以上を最優先で集める・時間/新規調査数の安全上限で必ず終了）
 # ==============================================================================
 def should_stop_run(start_time: float, new_checked_count: int) -> tuple:
     elapsed = time.monotonic() - start_time
@@ -738,7 +737,7 @@ def main() -> None:
     start_time = time.monotonic()
     notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
     checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
-    checked_pages = set()  # 毎回1ページ目からスタート
+    checked_pages = set()
 
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
@@ -747,7 +746,7 @@ def main() -> None:
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・未調査URL・色/サイズ無視・"
-        f"{MIN_PROFIT_ITEMS_FOUND}個以上を収集（最大{MAX_RUN_SECONDS}秒/新規{MAX_NEW_CHECKS_PER_RUN}件で終了）"
+        f"{MIN_PROFIT_ITEMS_FOUND}個以上を最優先収集（最大{MAX_RUN_SECONDS}秒/新規{MAX_NEW_CHECKS_PER_RUN}件で終了）"
     )
 
     profit_candidates = []
@@ -806,7 +805,7 @@ def main() -> None:
 
                     page_url = build_page_url(BASE_TARGET_URL, page)
                     try:
-                        res = requests.get(page_url, headers=HEADERS, timeout=5)
+                        res = requests.get(page_url, headers=HEADERS, timeout=3.5)
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         newly_checked_pages.add(page)
@@ -868,14 +867,16 @@ def main() -> None:
                         yahoo_sold, yahoo_best_info, has_match, is_diff_cat, used_kw = get_yahoo_fleamarket_data(
                             title, detail_hint, image_url
                         )
-                        time.sleep(SLEEP_SEC)
+                        if SLEEP_SEC > 0:
+                            time.sleep(SLEEP_SEC)
 
                         if is_diff_cat or not has_match:
                             unmatched_skipped_count += 1
                             continue
 
                         mercari_sold = get_mercari_sold_price_playwright(mercari_page, used_kw)
-                        time.sleep(SLEEP_SEC)
+                        if SLEEP_SEC > 0:
+                            time.sleep(SLEEP_SEC)
 
                         ref_source, ref_price, trefac_cheaper_by = compute_best_price_diff(
                             buy_price, mercari_sold, yahoo_sold
