@@ -28,15 +28,14 @@ MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000�
 MIN_NEW_ITEMS_TO_CHECK = 100        # 新しく調査する商品の最低数（100個以上）
 MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の最低発見数（10個以上）
 
-INITIAL_MAX_PAGE = 300              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 200              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 1500            # 探索ページ上限の最大値
-MAX_EMPTY_ROUNDS_RESET = 5          # リセット許容回数
+INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
+PAGE_EXPAND_STEP = 100              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 450             # 探索ページ上限の最大値（後ろの空ページ沼を防ぐ）
+MAX_CONSECUTIVE_ZERO_PAGES = 25     # 連続で新規調査0件のページが続いたら打ち切る閾値
+MAX_EMPTY_ROUNDS_RESET = 1          # リセット許容回数
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数
 
-# 一致度フィルター設定
-# Trueにすると「ジャンル一致」かつ「ブランド/モデル/商品コード一致」の候補のみ通知対象にする
 STRICT_MATCH_ONLY = True
 
 # ==============================================================================
@@ -150,7 +149,6 @@ def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> Non
 
 
 def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_count: int) -> tuple:
-    """未調査のページを探し、尽きたらページ上限を広げるかリセットする"""
     all_pages = list(range(1, current_max_page + 1))
     unchecked = [p for p in all_pages if p not in checked_pages]
 
@@ -238,7 +236,6 @@ def tokenize_clean(text: str, exclude_category_words: bool = False) -> list:
 
 
 def extract_product_codes(text: str) -> list:
-    """型番・モデルコード・商品コードらしい英数字コードを抽出"""
     src = text or ""
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,7}[A-Za-z0-9\-]*\b", src)
     codes = []
@@ -250,7 +247,6 @@ def extract_product_codes(text: str) -> list:
 
 
 def extract_brand_and_model(source_title: str, detail_text: str = "") -> tuple:
-    """ブランド語・モデル語・商品コードを整理して返す"""
     title_tokens = tokenize_clean(source_title, exclude_category_words=True)
     detail_tokens = tokenize_clean(detail_text, exclude_category_words=True)
 
@@ -275,7 +271,6 @@ def extract_brand_and_model(source_title: str, detail_text: str = "") -> tuple:
 
 
 def build_strict_search_keyword(base_title: str, detail_hint: str = "") -> str:
-    """ブランド＋モデル語/商品コード＋カテゴリを組み合わせた検索キーワードを作る"""
     brand, models, codes = extract_brand_and_model(base_title, detail_hint)
     cat = detect_category_group(f"{base_title} {detail_hint}")
     cat_word = CATEGORY_GROUPS[cat][0] if cat and CATEGORY_GROUPS.get(cat) else ""
@@ -284,7 +279,6 @@ def build_strict_search_keyword(base_title: str, detail_hint: str = "") -> str:
     if brand:
         parts.append(brand)
 
-    # 商品コードやモデル語を優先的に追加
     for m in (codes[:2] + models[:2]):
         if m and m.lower() not in [p.lower() for p in parts]:
             parts.append(m)
@@ -440,7 +434,6 @@ def calc_upper_band_price(prices: list) -> int:
 
 
 def evaluate_item_match(text_lower: str, source_cat: str, brand: str, model_tokens: list, codes: list) -> dict:
-    """ジャンル・ブランド・モデル・商品コードの一致度を評価する"""
     cand_cat = detect_category_group(text_lower)
     cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
@@ -798,7 +791,7 @@ def send_discord_hits(hits: list) -> None:
 
 
 # ==============================================================================
-# 完了判定（新商品を100個以上調査 かつ 2,000円以上を10個以上発見するまで終わらない）
+# 完了判定
 # ==============================================================================
 def is_goal_reached(new_checked_count: int, profit_2000_plus_count: int) -> bool:
     return (
@@ -819,7 +812,7 @@ def main() -> None:
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"終了条件: 新規商品 {MIN_NEW_ITEMS_TO_CHECK}件以上調査 かつ "
-        f"2,000円以上利益候補 {MIN_PROFIT_ITEMS_FOUND}件以上発見するまで継続"
+        f"2,000円以上利益候補 {MIN_PROFIT_ITEMS_FOUND}件以上発見（連続空振り{MAX_CONSECUTIVE_ZERO_PAGES}ページで打ち切り）"
     )
 
     profit_candidates = []
@@ -834,7 +827,9 @@ def main() -> None:
     over_budget_count = 0
     skipped_parse_count = 0
     unmatched_skipped_count = 0
-    current_max_page = max(INITIAL_MAX_PAGE, max(checked_pages) if checked_pages else INITIAL_MAX_PAGE)
+    consecutive_zero_new_pages = 0
+    stop_due_to_stagnation = False
+    current_max_page = INITIAL_MAX_PAGE
     reset_count = 0
 
     with sync_playwright() as p:
@@ -853,7 +848,7 @@ def main() -> None:
         mercari_page = context.new_page()
 
         try:
-            while not is_goal_reached(new_checked_count, len(profit_candidates)):
+            while not is_goal_reached(new_checked_count, len(profit_candidates)) and not stop_due_to_stagnation:
                 candidate_pages, current_max_page, reset_count = get_next_unchecked_pages(
                     checked_pages | newly_checked_pages, current_max_page, reset_count
                 )
@@ -875,11 +870,19 @@ def main() -> None:
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         newly_checked_pages.add(page)
+                        consecutive_zero_new_pages += 1
+                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
+                            stop_due_to_stagnation = True
+                            break
                         continue
 
                     if res.status_code != 200:
                         print(f"[page {page}] status={res.status_code}（スキップ）")
                         newly_checked_pages.add(page)
+                        consecutive_zero_new_pages += 1
+                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
+                            stop_due_to_stagnation = True
+                            break
                         continue
 
                     newly_checked_pages.add(page)
@@ -893,8 +896,14 @@ def main() -> None:
                     )
 
                     if not items:
+                        consecutive_zero_new_pages += 1
+                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
+                            print(f"連続{MAX_CONSECUTIVE_ZERO_PAGES}ページで新規調査が増えないため探索を終了します")
+                            stop_due_to_stagnation = True
+                            break
                         continue
 
+                    page_new_items = 0
                     for item in items:
                         if is_goal_reached(new_checked_count, len(profit_candidates)):
                             break
@@ -925,6 +934,7 @@ def main() -> None:
                             continue
 
                         new_checked_count += 1
+                        page_new_items += 1
                         newly_checked_urls.add(full_url)
 
                         image_url, detail_hint = fetch_trefac_detail_info(item, full_url)
@@ -995,6 +1005,15 @@ def main() -> None:
                                 f"   -> ★ 一致確認＆2,000円以上候補をキャッチ！ "
                                 f"({len(profit_candidates)}/{MIN_PROFIT_ITEMS_FOUND}件, 差額:{diff_display})"
                             )
+
+                    if page_new_items > 0:
+                        consecutive_zero_new_pages = 0
+                    else:
+                        consecutive_zero_new_pages += 1
+                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
+                            print(f"連続{MAX_CONSECUTIVE_ZERO_PAGES}ページで新規調査が増えないため探索を終了します")
+                            stop_due_to_stagnation = True
+                            break
         finally:
             browser.close()
 
