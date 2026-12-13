@@ -18,7 +18,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定（5個見つけたら終了・精度と回収率のバランス）
+# 探索・達成条件・通知のパラメータ設定（5個見つけたら即終了・粘り強く探索）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -30,9 +30,9 @@ MAX_NOTIFY_ITEMS = 5                # Discordに送る最大件数（5個）
 INITIAL_MAX_PAGE = 200              # 最初の探索ページ上限
 PAGE_EXPAND_STEP = 150              # ページが尽きたときに増やすページ数
 MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
-MAX_CONSECUTIVE_ZERO_PAGES = 220    # 連続で新規調査0件のページが続いたら打ち切る閾値
-MAX_EMPTY_ROUNDS_RESET = 5          # 5個達成まで粘るためのリセット許容回数
-SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
+MAX_CONSECUTIVE_ZERO_PAGES = 600    # 5個達成まで途中で切れないよう余裕を持たせる
+MAX_EMPTY_ROUNDS_RESET = 10         # 履歴リセットの許容回数
+SLEEP_SEC = 0.2                     # リクエスト間の待機秒数
 
 # ==============================================================================
 # HTTPヘッダ・除外ワード定義
@@ -283,7 +283,7 @@ def extract_brand_and_model_tokens(source_title: str, detail_hint: str = "") -> 
         model_tokens = [t for t in title_toks[1:] if t != brand and len(t) >= 2]
 
     for dt in detail_toks:
-        if dt != brand and dt not in brand.split() and dt not in model_tokens and len(dt) >= 3 and len(model_tokens) < 5:
+        if dt != brand and dt not in brand.split() and dt not in model_tokens and len(dt) >= 2 and len(model_tokens) < 5:
             model_tokens.append(dt)
 
     return brand, model_tokens[:5]
@@ -440,7 +440,7 @@ def calc_trimmed_median(prices: list) -> int:
     return prices[len(prices) // 2]
 
 
-def evaluate_strict_or_rescued_match(
+def evaluate_match(
     text_lower: str,
     img_key: str,
     source_cat: str,
@@ -452,7 +452,8 @@ def evaluate_strict_or_rescued_match(
     """
     1. ジャンル不一致は除外
     2. 型番コード一致 or 同一画像キー一致（最優先）
-    3. それ以外は ブランド一致 + 同一ジャンル + 有効モデル/特徴語一致（救済）
+    3. ブランド一致 + 同一ジャンル + モデル/特徴語一致（救済）
+    4. 同一ジャンル + ブランド一致（型番・モデル語が取れない場合の最終救済）
     """
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
@@ -460,13 +461,14 @@ def evaluate_strict_or_rescued_match(
 
     matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
     brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
-    matched_models = [m for m in model_tokens if len(m) >= 3 and m.lower() in text_lower]
+    matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
 
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
     rescued_model_match = bool(not cat_mismatch and cat_match and brand_match and len(matched_models) >= 1)
+    rescued_brand_cat_match = bool(not cat_mismatch and cat_match and brand_match and not model_tokens and not codes)
 
-    matched = bool(code_match or image_match or rescued_model_match)
+    matched = bool(code_match or image_match or rescued_model_match or rescued_brand_cat_match)
 
     if code_match:
         match_type = f"型番一致({','.join(matched_codes[:2])})"
@@ -474,6 +476,8 @@ def evaluate_strict_or_rescued_match(
         match_type = "画像キー一致"
     elif rescued_model_match:
         match_type = f"ブランド+ジャンル+モデル一致({','.join(matched_models[:2])})"
+    elif rescued_brand_cat_match:
+        match_type = f"ブランド+ジャンル一致({brand})"
     else:
         match_type = ""
 
@@ -487,6 +491,7 @@ def evaluate_strict_or_rescued_match(
         "code_match": code_match,
         "image_match": image_match,
         "rescued_model_match": rescued_model_match,
+        "rescued_brand_cat_match": rescued_brand_cat_match,
         "matched": matched,
         "match_type": match_type,
     }
@@ -504,7 +509,7 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     best_rescued = None
 
     for price, url, text_lower, img_key in yahoo_items:
-        ev = evaluate_strict_or_rescued_match(
+        ev = evaluate_match(
             text_lower, img_key, source_cat, brand, model_tokens, codes, source_img_key
         )
         if not ev["matched"]:
@@ -513,7 +518,7 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
             priority_prices.append(price)
             if best_priority is None:
                 best_priority = (price, url, ev["match_type"])
-        elif ev["rescued_model_match"]:
+        else:
             rescued_prices.append(price)
             if best_rescued is None:
                 best_rescued = (price, url, ev["match_type"])
@@ -730,7 +735,7 @@ def main() -> None:
         f"調査済ページ: {len(checked_pages)}ページ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
-    print(f"終了条件: 2,000円以上候補が {MIN_PROFIT_ITEMS_FOUND}件 見つかったら即終了（ノイズ除外・型番/画像優先＋モデル救済）")
+    print(f"終了条件: 2,000円以上候補が {MIN_PROFIT_ITEMS_FOUND}件 見つかったら即終了")
 
     profit_candidates = []
     newly_notified_urls = set()
