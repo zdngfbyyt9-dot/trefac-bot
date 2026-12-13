@@ -19,7 +19,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定
+# 探索・達成条件・通知のパラメータ設定（最適バランス）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -29,14 +29,13 @@ MIN_NEW_ITEMS_TO_CHECK = 100        # 新しく調査する商品の最低数（
 MIN_PROFIT_ITEMS_FOUND = 10         # 2,000円以上利益候補の最低発見数（10個以上）
 
 INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 100              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 450             # 探索ページ上限の最大値
-MAX_CONSECUTIVE_ZERO_PAGES = 30     # 連続で新規調査0件のページが続いたら打ち切る閾値
-MAX_EMPTY_ROUNDS_RESET = 1          # リセット許容回数
+PAGE_EXPAND_STEP = 150              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 1000            # 探索ページ上限の最大値
+MAX_CONSECUTIVE_ZERO_PAGES = 80     # 連続で新規調査0件のページが続いたら打ち切る閾値
+MAX_EMPTY_ROUNDS_RESET = 2          # リセット許容回数
 SLEEP_SEC = 0.25                    # リクエスト間の待機秒数
 MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数
 
-# True: ブランド＋ジャンルだけでなく「具体的なモデル名または型番・商品コード」が一致した候補のみ通知
 REQUIRE_TRUE_MODEL_OR_CODE = True
 
 # ==============================================================================
@@ -74,7 +73,6 @@ ALL_CATEGORY_WORDS = {
     w.lower() for words in CATEGORY_GROUPS.values() for w in words
 }
 
-# モデル名と誤認しやすい一般語・素材・状態・UI語を徹底除外
 NOISE_WORDS = {
     "sale", "new", "size", "サイズ", "レディース", "メンズ", "キッズ",
     "ユニセックス", "アイテム詳細", "トップ", "ブランド", "カラー",
@@ -176,9 +174,9 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
         reset_count += 1
         print(f"全ページ巡回済みのため、ページ履歴をリセットして再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
         checked_pages.clear()
-        fresh = list(range(1, current_max_page + 1))
+        fresh = list(range(1, INITIAL_MAX_PAGE + 1))
         random.shuffle(fresh)
-        return fresh, current_max_page, reset_count
+        return fresh, INITIAL_MAX_PAGE, reset_count
 
     print("探索上限・リセット上限に達したためループを終了します")
     return [], current_max_page, reset_count
@@ -672,7 +670,7 @@ def extract_price_and_title(item, full_url: str) -> tuple:
         before_price = txt.split(m.group(0))[0].strip()
         before_price = UI_PHRASE_PATTERN.sub(" ", before_price).strip()
         before_price = re.sub(r"^NEW\s*", "", before_price).strip()
-        before_price = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", "", before_price, flags=re.IGNORECASE).strip()
+        before_price = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?\S*", "", before_price, flags=re.IGNORECASE).strip()
         before_price = re.sub(
             r"^(?!(?:L\.L\.|D\.A\.|A\.P\.C\.))(?:XXS|XS|S|M|L|XL|XXL|\d{1,2})\s+",
             "",
@@ -842,7 +840,8 @@ def main() -> None:
     duplicate_product_skipped_count = 0
     consecutive_zero_new_pages = 0
     stop_due_to_stagnation = False
-    current_max_page = INITIAL_MAX_PAGE
+    current_max_page = max(INITIAL_MAX_PAGE, (max(checked_pages) + PAGE_EXPAND_STEP) if checked_pages else INITIAL_MAX_PAGE)
+    current_max_page = min(MAX_EXPANDED_PAGE, current_max_page)
     reset_count = 0
 
     with sync_playwright() as p:
