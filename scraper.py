@@ -36,10 +36,10 @@ MIN_PROFIT_ITEMS_FOUND = 5          # 最低ライン（5個以上）
 MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数（制限なし方針に合わせ拡大）
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
-MAX_NEW_CHECKS_PER_RUN = 500        # 1回の実行で新規調査する上限件数
+MAX_NEW_CHECKS_PER_RUN = 300        # 429を抑えつつ効率よく調査する上限件数
 PAGES_PER_ROUND = 5                 # 1周あたり各クエリで見るページ数（偏り防止）
 MAX_PAGES_PER_QUERY = 25            # 1キーワードあたりの最大ページ数
-YAHOO_SLEEP_SEC = 0.25              # Yahoo!フリマ429防止のための待機秒数
+YAHOO_SLEEP_SEC = 0.55              # Yahoo!フリマ429防止のための待機秒数
 
 # 多様なジャンル・ブランドをバランスよく巡回するクエリ群
 SEARCH_QUERIES = [
@@ -348,7 +348,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
             image_url = src if src.startswith("http") else f"https://www.trefac.jp{src}"
 
     try:
-        res = requests.get(item_page_url, headers=HEADERS, timeout=3.5)
+        res = requests.get(item_page_url, headers=HEADERS, timeout=4.0)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, "html.parser")
             for tag in soup.select("header, footer, nav, script, style, noscript"):
@@ -448,7 +448,7 @@ def evaluate_same_item_match(
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
     model_match = bool(not cat_mismatch and brand_match and (cat_match or not source_cat) and len(matched_models) >= 1)
-    brand_cat_match = bool(not cat_mismatch and brand_match and cat_match and not model_tokens)
+    brand_cat_match = bool(not cat_mismatch and brand_match and cat_match)
 
     matched = bool(code_match or image_match or model_match or brand_cat_match)
 
@@ -507,11 +507,11 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
 
     try:
         time.sleep(YAHOO_SLEEP_SEC)
-        res = requests.get(url, headers=HEADERS, timeout=4.0)
+        res = requests.get(url, headers=HEADERS, timeout=4.5)
         if res.status_code == 429:
-            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため2秒待機）")
-            time.sleep(2.0)
-            res = requests.get(url, headers=HEADERS, timeout=4.0)
+            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため4秒待機）")
+            time.sleep(4.0)
+            res = requests.get(url, headers=HEADERS, timeout=4.5)
 
         if res.status_code != 200:
             print(f"   -> yahoo_fleamarket kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
@@ -663,7 +663,6 @@ def main() -> None:
     exhausted_queries = set()
     stopped = False
 
-    # ラウンドごとに各クエリを PAGES_PER_ROUND ページずつ巡回し、全ブランドに機会を回す
     for round_start_page in range(1, MAX_PAGES_PER_QUERY + 1, PAGES_PER_ROUND):
         round_end_page = min(MAX_PAGES_PER_QUERY, round_start_page + PAGES_PER_ROUND - 1)
         print(f"=== 巡回ラウンド: ページ {round_start_page}〜{round_end_page}（現在 {len(profit_candidates)}件発見） ===")
@@ -689,7 +688,7 @@ def main() -> None:
 
                 page_url = build_query_page_url(query_word, page)
                 try:
-                    res = requests.get(page_url, headers=HEADERS, timeout=3.5)
+                    res = requests.get(page_url, headers=HEADERS, timeout=4.0)
                 except Exception as e:
                     print(f"[{q_label} / page {page}] 取得エラー: {e}")
                     continue
