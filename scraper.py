@@ -18,7 +18,7 @@ CHECKED_URLS_FILE = "checked_urls.json"
 CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
-# 探索・達成条件・通知のパラメータ設定（5個見つけたら即終了・粘り強く探索）
+# 探索・達成条件・通知のパラメータ設定（5個見つかるまで終わらせない）
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
@@ -27,15 +27,14 @@ MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000�
 MIN_PROFIT_ITEMS_FOUND = 5          # 5個見つかったら終了
 MAX_NOTIFY_ITEMS = 5                # Discordに送る最大件数（5個）
 
-INITIAL_MAX_PAGE = 200              # 最初の探索ページ上限
-PAGE_EXPAND_STEP = 150              # ページが尽きたときに増やすページ数
-MAX_EXPANDED_PAGE = 1200            # 探索ページ上限の最大値
-MAX_CONSECUTIVE_ZERO_PAGES = 600    # 5個達成まで途中で切れないよう余裕を持たせる
-MAX_EMPTY_ROUNDS_RESET = 10         # 履歴リセットの許容回数
+INITIAL_MAX_PAGE = 250              # 最初の探索ページ上限
+PAGE_EXPAND_STEP = 250              # ページが尽きたときに増やすページ数
+MAX_EXPANDED_PAGE = 2500            # 探索ページ上限の最大値
+MAX_EMPTY_ROUNDS_RESET = 30         # 5個見つかるまでリセットして探し続ける上限
 SLEEP_SEC = 0.2                     # リクエスト間の待機秒数
 
 # ==============================================================================
-# HTTPヘッダ・除外ワード定義
+# HTTPヘッダ・除外/無視ワード定義（色・サイズは無視、ノイズ語は除外）
 # ==============================================================================
 HEADERS = {
     "User-Agent": (
@@ -69,18 +68,24 @@ ALL_CATEGORY_WORDS = {
     w.lower() for words in CATEGORY_GROUPS.values() for w in words
 }
 
-FORBIDDEN_NON_MODEL_WORDS = {
+# 色・サイズ・状態・表ラベル・原産国表記（同一商品判定では無視/除外）
+IGNORED_ATTR_AND_NOISE_WORDS = {
+    # 原産国
     "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製",
     "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製", "タイ製", "台湾製",
+    # 表ラベル・UI
     "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品",
-    "カラー", "素材", "製造国", "状態", "サイズ", "参考サイズ", "実寸", "全長",
-    "メンズ", "レディース", "キッズ", "ユニセックス", "特になし", "なし", "あり",
-    "税込", "税抜", "円", "ポイント", "獲得", "詳細", "中古", "中古品", "美品", "新品", "未使用",
-    "シルク", "コットン", "綿", "ポリエステル", "ウール", "レザー", "革", "ナイロン", "レーヨン", "リネン",
-    "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー", "グリーン",
-    "アイテム説明", "ご購入時の注意点", "タグ表記サイズ", "計測サイズ", "カートに入れる",
-    "ログイン", "ログアウト", "新規会員登録", "会員登録", "マイページ", "お気に入り",
-    "店舗検索", "利用規約", "トレファク", "トレジャーファクトリー", "sale", "new", "size",
+    "カラー", "素材", "製造国", "状態", "サイズ", "参考サイズ", "実寸", "全長", "特になし",
+    "税込", "税抜", "円", "ポイント", "獲得", "詳細", "カートに入れる",
+    # 状態・性別・サイズ（色・サイズは無視）
+    "メンズ", "レディース", "キッズ", "ユニセックス", "中古", "中古品", "美品", "新品", "未使用",
+    "xxs", "xs", "s", "m", "l", "xl", "xxl", "free", "f", "sale", "new", "size",
+    # 色（色は無視して同一商品として扱う）
+    "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
+    "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー",
+    "黒", "白", "紺", "灰", "茶", "赤", "青", "緑", "黄", "桃", "紫", "橙", "金", "銀",
+    "black", "white", "navy", "gray", "grey", "beige", "brown", "red", "blue",
+    "green", "yellow", "pink", "purple", "orange", "gold", "silver",
 }
 
 SOLD_OUT_PATTERN = re.compile(
@@ -119,7 +124,7 @@ def normalize_image_key(img_url: str) -> str:
     return filename
 
 
-def load_url_set(filepath: str, cap: int = 20000) -> set:
+def load_url_set(filepath: str, cap: int = 30000) -> set:
     if not os.path.exists(filepath):
         return set()
     try:
@@ -132,7 +137,7 @@ def load_url_set(filepath: str, cap: int = 20000) -> set:
     return set()
 
 
-def save_url_set(url_set: set, filepath: str, cap: int = 20000) -> None:
+def save_url_set(url_set: set, filepath: str, cap: int = 30000) -> None:
     try:
         cleaned = sorted({normalize_item_url(u) for u in url_set if normalize_item_url(u)})[-cap:]
         with open(filepath, "w", encoding="utf-8") as f:
@@ -179,11 +184,11 @@ def get_next_unchecked_pages(checked_pages: set, current_max_page: int, reset_co
 
     if reset_count < MAX_EMPTY_ROUNDS_RESET:
         reset_count += 1
-        print(f"未調査ページがなくなったため、ページ履歴をリセットして1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
+        print(f"5個達成まで探し続けるため、ページ履歴をリセットして1ページ目から再探索します（{reset_count}/{MAX_EMPTY_ROUNDS_RESET}）")
         fresh = list(range(1, INITIAL_MAX_PAGE + 1))
         return fresh, INITIAL_MAX_PAGE, reset_count, True
 
-    print("探索上限・リセット上限に達したためループを終了します")
+    print("リセット上限に達したためループを終了します")
     return [], current_max_page, reset_count, False
 
 
@@ -198,24 +203,26 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# テキスト整形・ジャンル/ブランド/型番コード/モデル特徴抽出
+# テキスト整形・同一商品抽出（色・サイズは無視、ノイズは除外）
 # ==============================================================================
-def strip_forbidden_words(text: str) -> str:
+def strip_color_size_and_noise(text: str) -> str:
     s = UI_PHRASE_PATTERN.sub(" ", text or "")
-    for w in FORBIDDEN_NON_MODEL_WORDS:
+    s = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"カラー\s*[:：]?\s*[^\s/]+", " ", s, flags=re.IGNORECASE)
+
+    for w in IGNORED_ATTR_AND_NOISE_WORDS:
         if re.fullmatch(r"[A-Za-z]+", w):
             s = re.sub(rf"\b{re.escape(w)}\b", " ", s, flags=re.IGNORECASE)
         else:
             s = s.replace(w, " ")
+
+    s = re.sub(r"[¥￥:：]", " ", s)
     s = re.sub(r"\s+", " ", s).strip(" .:-")
     return s
 
 
 def clean_search_keyword(title: str) -> str:
-    kw = strip_forbidden_words(title or "")
-    kw = re.sub(r"サイズ\s*[:：]?\s*(?:SIZE\s*)?[A-Za-z0-9\-/]*", " ", kw, flags=re.IGNORECASE)
-    kw = re.sub(r"(?<![A-Za-z0-9.])(?:XXS|XS|S|M|L|XL|XXL|SM|ML|FREE|F)(?![A-Za-z0-9.])", " ", kw, flags=re.IGNORECASE)
-    kw = re.sub(r"[¥￥:：]", " ", kw)
+    kw = strip_color_size_and_noise(title or "")
     kw = re.sub(r"(?:^|\s)\.\d+(?=\s|$)", " ", kw)
     kw = re.sub(r"\s+", " ", kw).strip(" .:-")
     return kw[:45]
@@ -238,14 +245,14 @@ def detect_category_group(text: str) -> str:
     return ""
 
 
-def tokenize_clean_tokens(text: str) -> list:
-    cleaned = strip_forbidden_words(text or "")
+def tokenize_item_tokens(text: str) -> list:
+    cleaned = strip_color_size_and_noise(text or "")
     raw_tokens = re.findall(r"[A-Za-z0-9.\-_]{2,}|[一-龠々ぁ-んァ-ヶー]{2,}", cleaned)
     tokens = []
-    forbidden_low = {w.lower() for w in FORBIDDEN_NON_MODEL_WORDS}
+    ignored_low = {w.lower() for w in IGNORED_ATTR_AND_NOISE_WORDS}
     for t in raw_tokens:
         low = t.strip(".").lower()
-        if len(low) < 2 or low in forbidden_low or low in ALL_CATEGORY_WORDS:
+        if len(low) < 2 or low in ignored_low or low in ALL_CATEGORY_WORDS:
             continue
         if re.fullmatch(r"\d+(?:cm|mm|g|kg|ml|l|号)?", low):
             continue
@@ -257,12 +264,12 @@ def tokenize_clean_tokens(text: str) -> list:
 
 
 def extract_product_codes(text: str) -> list:
-    src = strip_forbidden_words(text or "")
+    src = strip_color_size_and_noise(text or "")
     matches = re.findall(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,6}[A-Za-z0-9\-]*\b", src)
     codes = []
     for m in matches:
         c = m.strip(" -_").lower()
-        if len(c) < 4:
+        if len(c) < 3:
             continue
         if re.fullmatch(r"(?:19|20)\d{2}(?:ss|aw|fw)?", c):
             continue
@@ -272,8 +279,8 @@ def extract_product_codes(text: str) -> list:
 
 
 def extract_brand_and_model_tokens(source_title: str, detail_hint: str = "") -> tuple:
-    title_toks = tokenize_clean_tokens(source_title)
-    detail_toks = tokenize_clean_tokens(detail_hint)
+    title_toks = tokenize_item_tokens(source_title)
+    detail_toks = tokenize_item_tokens(detail_hint)
 
     if len(title_toks) >= 2 and re.fullmatch(r"[a-z]{2,}", title_toks[0]) and re.fullmatch(r"[a-z]{2,}", title_toks[1]):
         brand = f"{title_toks[0]} {title_toks[1]}"
@@ -381,7 +388,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
                     image_url = og["content"]
 
             for el in soup.select("h1, h2, .item_name, .goods_name, .detail_title, .model_num, .item_code"):
-                txt = strip_forbidden_words(" ".join(el.get_text(" ").split()))
+                txt = strip_color_size_and_noise(" ".join(el.get_text(" ").split()))
                 if 2 <= len(txt) <= 120 and txt not in hints:
                     hints.append(txt)
 
@@ -440,7 +447,7 @@ def calc_trimmed_median(prices: list) -> int:
     return prices[len(prices) // 2]
 
 
-def evaluate_match(
+def evaluate_same_item_match(
     text_lower: str,
     img_key: str,
     source_cat: str,
@@ -450,48 +457,37 @@ def evaluate_match(
     source_img_key: str,
 ) -> dict:
     """
+    色・サイズは無視して「同じ商品」か判定する。
     1. ジャンル不一致は除外
-    2. 型番コード一致 or 同一画像キー一致（最優先）
-    3. ブランド一致 + 同一ジャンル + モデル/特徴語一致（救済）
-    4. 同一ジャンル + ブランド一致（型番・モデル語が取れない場合の最終救済）
+    2. 型番コード一致 or 同一画像キー一致
+    3. ブランド一致 + 同一ジャンル + モデル/特徴語一致
     """
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
     cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
 
-    matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
+    matched_codes = [c for c in codes if len(c) >= 3 and c.lower() in text_lower]
     brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
     matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
 
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
-    rescued_model_match = bool(not cat_mismatch and cat_match and brand_match and len(matched_models) >= 1)
-    rescued_brand_cat_match = bool(not cat_mismatch and cat_match and brand_match and not model_tokens and not codes)
+    model_match = bool(not cat_mismatch and brand_match and (cat_match or not source_cat) and len(matched_models) >= 1)
 
-    matched = bool(code_match or image_match or rescued_model_match or rescued_brand_cat_match)
+    matched = bool(code_match or image_match or model_match)
 
     if code_match:
         match_type = f"型番一致({','.join(matched_codes[:2])})"
     elif image_match:
-        match_type = "画像キー一致"
-    elif rescued_model_match:
-        match_type = f"ブランド+ジャンル+モデル一致({','.join(matched_models[:2])})"
-    elif rescued_brand_cat_match:
-        match_type = f"ブランド+ジャンル一致({brand})"
+        match_type = "同一画像一致"
+    elif model_match:
+        match_type = f"同一モデル一致({','.join(matched_models[:2])})"
     else:
         match_type = ""
 
     return {
         "cand_cat": cand_cat,
         "cat_mismatch": cat_mismatch,
-        "cat_match": cat_match,
-        "brand_match": brand_match,
-        "matched_codes": matched_codes,
-        "matched_models": matched_models,
-        "code_match": code_match,
-        "image_match": image_match,
-        "rescued_model_match": rescued_model_match,
-        "rescued_brand_cat_match": rescued_brand_cat_match,
         "matched": matched,
         "match_type": match_type,
     }
@@ -503,35 +499,23 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
     source_img_key = normalize_image_key(source_image_url)
 
-    priority_prices = []
-    rescued_prices = []
-    best_priority = None
-    best_rescued = None
+    matched_prices = []
+    best_match = None
 
     for price, url, text_lower, img_key in yahoo_items:
-        ev = evaluate_match(
+        ev = evaluate_same_item_match(
             text_lower, img_key, source_cat, brand, model_tokens, codes, source_img_key
         )
         if not ev["matched"]:
             continue
-        if ev["code_match"] or ev["image_match"]:
-            priority_prices.append(price)
-            if best_priority is None:
-                best_priority = (price, url, ev["match_type"])
-        else:
-            rescued_prices.append(price)
-            if best_rescued is None:
-                best_rescued = (price, url, ev["match_type"])
+        matched_prices.append(price)
+        if best_match is None:
+            best_match = (price, url, ev["match_type"])
 
-    if priority_prices:
-        med = calc_trimmed_median(priority_prices)
-        best_price, best_url, mtype = best_priority
+    if matched_prices:
+        med = calc_trimmed_median(matched_prices)
+        best_price, best_url, mtype = best_match
         return med, f"{best_url} （{best_price:,}円 / ✅{mtype}）", True, False
-
-    if rescued_prices:
-        med = calc_trimmed_median(rescued_prices)
-        best_price, best_url, mtype = best_rescued
-        return med, f"{best_url} （{best_price:,}円 / 🟦{mtype}）", True, False
 
     return 0, "", False, False
 
@@ -679,7 +663,7 @@ def format_discord_card(
     diff_text = format_diff_str(trefac_cheaper_by)
 
     lines = [
-        f"{title}  🟢 一致確定 {tag}".strip(),
+        f"{title}  🟢 同一商品一致 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: {ref_source}）",
         f"📊 相場目安: Yahoo {yahoo_sold:,}円 / メルカリ {mercari_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
@@ -719,15 +703,15 @@ def send_discord_hits(hits: list) -> None:
 
 
 # ==============================================================================
-# 完了判定（5個見つかったら即終了）
+# 完了判定（5個見つかったら終了・見つかるまでは探し続ける）
 # ==============================================================================
 def is_goal_reached(profit_count: int) -> bool:
     return profit_count >= MIN_PROFIT_ITEMS_FOUND
 
 
 def main() -> None:
-    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=20000)
-    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=20000)
+    notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
+    checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
     checked_pages = load_checked_pages()
 
     print(
@@ -735,7 +719,7 @@ def main() -> None:
         f"調査済ページ: {len(checked_pages)}ページ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
-    print(f"終了条件: 2,000円以上候補が {MIN_PROFIT_ITEMS_FOUND}件 見つかったら即終了")
+    print(f"終了条件: 未調査URLから同一商品＆2,000円以上差額が {MIN_PROFIT_ITEMS_FOUND}件 見つかるまで探し続け、5件で終了")
 
     profit_candidates = []
     newly_notified_urls = set()
@@ -747,8 +731,6 @@ def main() -> None:
     over_budget_count = 0
     sold_skipped_count = 0
     unmatched_skipped_count = 0
-    consecutive_zero_new_pages = 0
-    stop_due_to_stagnation = False
     current_max_page = min(MAX_EXPANDED_PAGE, INITIAL_MAX_PAGE)
     reset_count = 0
 
@@ -768,7 +750,7 @@ def main() -> None:
         mercari_page = context.new_page()
 
         try:
-            while not is_goal_reached(len(profit_candidates)) and not stop_due_to_stagnation:
+            while not is_goal_reached(len(profit_candidates)):
                 candidate_pages, current_max_page, reset_count, did_reset = get_next_unchecked_pages(
                     checked_pages | newly_checked_pages, current_max_page, reset_count
                 )
@@ -781,7 +763,7 @@ def main() -> None:
 
                 for page in candidate_pages:
                     if is_goal_reached(len(profit_candidates)):
-                        print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため探索を終了します")
+                        print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため終了します")
                         break
 
                     if page in checked_pages or page in newly_checked_pages:
@@ -793,18 +775,10 @@ def main() -> None:
                     except Exception as e:
                         print(f"[page {page}] 取得エラー: {e}")
                         newly_checked_pages.add(page)
-                        consecutive_zero_new_pages += 1
-                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
-                            stop_due_to_stagnation = True
-                            break
                         continue
 
                     if res.status_code != 200:
                         newly_checked_pages.add(page)
-                        consecutive_zero_new_pages += 1
-                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
-                            stop_due_to_stagnation = True
-                            break
                         continue
 
                     newly_checked_pages.add(page)
@@ -816,16 +790,11 @@ def main() -> None:
                     )
 
                     if not items:
-                        consecutive_zero_new_pages += 1
-                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
-                            stop_due_to_stagnation = True
-                            break
                         continue
 
-                    page_new_items = 0
                     for item in items:
                         if is_goal_reached(len(profit_candidates)):
-                            print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため探索を終了します")
+                            print(f"{MIN_PROFIT_ITEMS_FOUND}件見つかったため終了します")
                             break
 
                         href = item.get("href", "")
@@ -851,7 +820,6 @@ def main() -> None:
                             continue
 
                         new_checked_count += 1
-                        page_new_items += 1
                         newly_checked_urls.add(full_url)
 
                         image_url, detail_hint, sold_out = fetch_trefac_detail_info(item, full_url)
@@ -900,19 +868,11 @@ def main() -> None:
                             )
 
                             if is_goal_reached(len(profit_candidates)):
-                                print(f"{MIN_PROFIT_ITEMS_FOUND}件達成したため即終了します")
+                                print(f"{MIN_PROFIT_ITEMS_FOUND}件達成したため終了します")
                                 break
 
                     if is_goal_reached(len(profit_candidates)):
                         break
-
-                    if page_new_items > 0:
-                        consecutive_zero_new_pages = 0
-                    else:
-                        consecutive_zero_new_pages += 1
-                        if consecutive_zero_new_pages >= MAX_CONSECUTIVE_ZERO_PAGES:
-                            stop_due_to_stagnation = True
-                            break
         finally:
             browser.close()
 
@@ -925,7 +885,7 @@ def main() -> None:
 
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
-        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=20000)
+        save_url_set(checked_urls, CHECKED_URLS_FILE, cap=30000)
 
     print(
         f"集計完了: 新規調査={new_checked_count}件 / 売切除外={sold_skipped_count}件 / "
@@ -937,7 +897,7 @@ def main() -> None:
     if hits:
         send_discord_hits(hits)
         notified_urls.update(newly_notified_urls)
-        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=20000)
+        save_url_set(notified_urls, NOTIFIED_CACHE_FILE, cap=30000)
 
 
 if __name__ == "__main__":
