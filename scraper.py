@@ -17,14 +17,14 @@ def print(*args, **kwargs):
 
 
 # ==============================================================================
-# 環境変数・ファイルパス設定
+# 環境変数・ファイルパス・店舗設定
 # ==============================================================================
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
+SHOP_CODE = os.environ.get("TREFAC_SHOP_CODE", "").strip()  # 特定店舗に絞る場合はコードを指定
 
 NOTIFIED_CACHE_FILE = "notified_urls.json"
 CHECKED_URLS_FILE = "checked_urls.json"
-CHECKED_PAGES_FILE = "checked_pages.json"
 
 # ==============================================================================
 # 探索・達成条件・安全終了ガードのパラメータ設定
@@ -33,16 +33,16 @@ MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
 MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
 
-MIN_PROFIT_ITEMS_FOUND = 5          # 最低ライン（5個以上）
-MAX_NOTIFY_ITEMS = 20               # Discordに送る最大件数
+MIN_PROFIT_ITEMS_FOUND = 10         # 目標ライン（10件以上）
+MAX_NOTIFY_ITEMS = 30               # Discordに送る最大件数（制限なし方針に合わせ大きめに確保）
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
-MAX_NEW_CHECKS_PER_RUN = 300        # 1回の実行で新規調査する上限件数
-MAX_PAGES = 1000                    # 最大ページ数
-YAHOO_SLEEP_SEC = 0.5               # Yahoo!フリマ429防止のための待機秒数
+MAX_NEW_CHECKS_PER_RUN = 450        # 1回の実行で新規調査する上限件数
+MAX_PAGES = 250                     # 直近1日の新着・変化が集中する前方ページを優先探索
+YAHOO_SLEEP_SEC = 0.45              # Yahoo!フリマ429防止のための待機秒数
 
 # ==============================================================================
-# HTTPヘッダ・除外/無視ワード定義（色・サイズは無視、ノイズ/原産国/表ラベル除外）
+# HTTPヘッダ・除外/無視ワード定義（色・大きさ・サイズは無視、ノイズ/原産国/表ラベル除外）
 # ==============================================================================
 HEADERS = {
     "User-Agent": (
@@ -71,13 +71,18 @@ ALL_CATEGORY_WORDS = {
 }
 
 IGNORED_ATTR_AND_NOISE_WORDS = {
+    # 原産国・製造国表記
     "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製",
     "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製", "タイ製", "台湾製",
+    # 詳細表ラベル・UI文言
     "アイテム", "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品",
     "カラー", "素材", "製造国", "状態", "サイズ", "参考サイズ", "実寸", "全長", "特になし",
     "税込", "税抜", "円", "ポイント", "獲得", "詳細", "カートに入れる",
+    # 状態・性別・サイズ・大きさ（同一判定で無視）
     "メンズ", "レディース", "キッズ", "ユニセックス", "中古", "中古品", "美品", "新品", "未使用",
     "xxs", "xs", "s", "m", "l", "xl", "xxl", "free", "f", "sale", "new", "size", "cm", "mm",
+    "ビッグ", "オーバーサイズ", "ミニ", "スモール", "ミディアム", "ラージ", "コンパクト",
+    # 色表記（色は無視して同一商品として扱う）
     "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
     "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー",
     "黒", "白", "紺", "灰", "茶", "赤", "青", "緑", "黄", "桃", "紫", "橙", "金", "銀",
@@ -143,27 +148,19 @@ def save_url_set(url_set: set, filepath: str, cap: int = 30000) -> None:
         print(f"履歴ファイルの保存エラー（{filepath}）: {e}")
 
 
-def save_checked_pages(page_set: set, filepath: str = CHECKED_PAGES_FILE) -> None:
-    try:
-        trimmed = sorted(page_set)
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(trimmed, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"調査済ページ履歴の保存エラー: {e}")
-
-
 def build_page_url(base_url: str, page_num: int) -> str:
-    if page_num <= 1:
-        return base_url
     parsed = urllib.parse.urlparse(base_url)
     query = urllib.parse.parse_qs(parsed.query)
-    query["page"] = [str(page_num)]
+    if page_num > 1:
+        query["page"] = [str(page_num)]
+    if SHOP_CODE:
+        query["shop"] = [SHOP_CODE]
     new_query = urllib.parse.urlencode(query, doseq=True)
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
 
 
 # ==============================================================================
-# テキスト整形・同一商品抽出（色・サイズは無視、ブランド語をモデル語に混ぜない）
+# テキスト整形・同一商品抽出（色・大きさ・サイズは無視）
 # ==============================================================================
 def strip_color_size_and_noise(text: str) -> str:
     s = UI_PHRASE_PATTERN.sub(" ", text or "")
@@ -440,7 +437,7 @@ def evaluate_same_item_match(
 
     code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
     image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
-    model_match = bool(not cat_mismatch and brand_match and (cat_match or not source_cat) and len(matched_models) >= 1)
+    model_match = bool(not cat_mismatch and brand_match and len(matched_models) >= 1)
     brand_cat_match = bool(not cat_mismatch and brand_match and cat_match)
 
     matched = bool(code_match or image_match or model_match or brand_cat_match)
@@ -448,9 +445,9 @@ def evaluate_same_item_match(
     if code_match:
         match_type = f"型番一致({','.join(matched_codes[:2])})"
     elif image_match:
-        match_type = "同一画像一致"
+        match_type = "見た目同一(画像一致)"
     elif model_match:
-        match_type = f"同一モデル一致({','.join(matched_models[:2])})"
+        match_type = f"モデル一致({','.join(matched_models[:2])})"
     elif brand_cat_match:
         match_type = f"ブランド+カテゴリ一致({brand}/{cand_cat})"
     else:
@@ -581,8 +578,8 @@ def format_discord_card(
     diff_text = format_diff_str(trefac_cheaper_by)
 
     lines = [
-        f"🚨 トレファク仕入候補 ({rank}/{total})",
-        f"{title}  🟢 同一商品一致 {tag}".strip(),
+        f"🚨 トレファク新着仕入候補 ({rank}/{total})",
+        f"{title}  🟢 同一商品/見た目一致 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: Yahoo!フリマ一致中央値）",
         f"📊 一致中央値: {yahoo_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
@@ -620,9 +617,11 @@ def send_discord_hits(hits: list) -> None:
 
 
 # ==============================================================================
-# 完了判定（時間/新規調査数の安全上限で必ず終了）
+# 完了判定（10件以上達成または安全上限で終了）
 # ==============================================================================
-def should_stop_run(start_time: float, new_checked_count: int) -> tuple:
+def should_stop_run(start_time: float, new_checked_count: int, found_count: int) -> tuple:
+    if found_count >= MIN_PROFIT_ITEMS_FOUND:
+        return True, f"目標の{MIN_PROFIT_ITEMS_FOUND}件以上に到達"
     elapsed = time.monotonic() - start_time
     if elapsed >= MAX_RUN_SECONDS:
         return True, f"実行上限時間({MAX_RUN_SECONDS}秒)に到達"
@@ -636,20 +635,20 @@ def main() -> None:
     notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
     checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
 
+    shop_label = f"店舗コード:{SHOP_CODE}" if SHOP_CODE else "全店舗対象（河合町に実店舗なしのため）"
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
-        f"開始: 1ページ目から上から1個ずつ"
+        f"対象: {shop_label}"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
-        f"条件: 全件・1ページ目から上から1個ずつ調査 / 仕入{MAX_BUY_PRICE:,}円以下・"
-        f"差額{MIN_PRICE_DIFF:,}円以上・{MIN_PROFIT_ITEMS_FOUND}個以上目標（最大{MAX_RUN_SECONDS}秒）"
+        f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・"
+        f"型番/モデル一致または見た目同一（色・大きさ・サイズ無視）・{MIN_PROFIT_ITEMS_FOUND}件以上目標（最大{MAX_RUN_SECONDS}秒）"
     )
 
     profit_candidates = []
     newly_notified_urls = set()
     newly_checked_urls = set()
-    newly_checked_pages = set()
     seen_urls = set()
 
     new_checked_count = 0
@@ -659,7 +658,7 @@ def main() -> None:
 
     stopped = False
     for page in range(1, MAX_PAGES + 1):
-        stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
+        stop_now, stop_reason = should_stop_run(start_time, new_checked_count, len(profit_candidates))
         if stop_now:
             print(f"{stop_reason}したため探索を終了します")
             stopped = True
@@ -670,14 +669,11 @@ def main() -> None:
             res = requests.get(page_url, headers=HEADERS, timeout=4.0)
         except Exception as e:
             print(f"[page {page}] 取得エラー: {e}")
-            newly_checked_pages.add(page)
             continue
 
         if res.status_code != 200:
-            newly_checked_pages.add(page)
             break
 
-        newly_checked_pages.add(page)
         soup = BeautifulSoup(res.text, "html.parser")
         items = soup.select("a[href*='/store/']")
         print(
@@ -689,7 +685,7 @@ def main() -> None:
             break
 
         for item in items:
-            stop_now, stop_reason = should_stop_run(start_time, new_checked_count)
+            stop_now, stop_reason = should_stop_run(start_time, new_checked_count, len(profit_candidates))
             if stop_now:
                 print(f"{stop_reason}したため探索を終了します")
                 stopped = True
@@ -752,9 +748,9 @@ def main() -> None:
                     profit_candidates.append((trefac_cheaper_by, card_payload))
                     newly_notified_urls.add(full_url)
                     status_mark = (
-                        "5個以上達成！"
+                        f"{MIN_PROFIT_ITEMS_FOUND}件以上達成！"
                         if len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
-                        else f"{MIN_PROFIT_ITEMS_FOUND}個まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}個"
+                        else f"{MIN_PROFIT_ITEMS_FOUND}件まであと{MIN_PROFIT_ITEMS_FOUND - len(profit_candidates)}件"
                     )
                     print(
                         f"   -> ★ {len(profit_candidates)}件目キャッチ！"
@@ -772,19 +768,16 @@ def main() -> None:
         for idx, payload in enumerate(selected_payloads, start=1)
     ]
 
-    if newly_checked_pages:
-        save_checked_pages(newly_checked_pages)
-
     if newly_checked_urls:
         checked_urls.update(newly_checked_urls)
         save_url_set(checked_urls, CHECKED_URLS_FILE, cap=30000)
 
-    reached_five_plus = len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
+    reached_target = len(profit_candidates) >= MIN_PROFIT_ITEMS_FOUND
     print(
         f"集計完了: 新規調査={new_checked_count}件 / 売切除外={sold_skipped_count}件 / "
         f"10,000円超除外={over_budget_count}件 / 一致除外={unmatched_skipped_count}件 / "
-        f"2000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
-        f"5個以上達成={reached_five_plus}"
+        f"3000円以上発見={len(profit_candidates)}件 / 通知送信数={len(hits)}件 / "
+        f"{MIN_PROFIT_ITEMS_FOUND}件以上達成={reached_target}"
     )
 
     if hits:
