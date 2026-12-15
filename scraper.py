@@ -45,8 +45,8 @@ MIN_PROFIT_ITEMS_FOUND = 10         # 目標ライン（10件以上）
 MAX_NOTIFY_ITEMS = 30               # Discordに送る最大件数
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
-MAX_NEW_CHECKS_PER_RUN = 350        # 429を抑えつつ探索する新規調査上限
-MAX_PAGES = 250                     # 新着が集中する前方ページを優先探索
+MAX_NEW_CHECKS_PER_RUN = 450        # 1回の実行で新規調査する上限件数
+MAX_PAGES = 1000                    # 250ページ以降まで深く探索できるよう拡大
 YAHOO_SLEEP_SEC = 0.75              # Yahoo!フリマ429防止のための待機秒数
 IMAGE_SIMILARITY_THRESHOLD = 0.78   # 画像類似度の採用しきい値（0.0〜1.0）
 
@@ -93,7 +93,6 @@ IGNORED_ATTR_AND_NOISE_WORDS = {
     "黒", "白", "紺", "灰", "茶", "赤", "青", "緑", "黄", "桃", "紫", "橙", "金", "銀",
     "black", "white", "navy", "gray", "grey", "beige", "brown", "red", "blue",
     "green", "yellow", "pink", "purple", "orange", "gold", "silver",
-    # よく出るブランド語の一部がモデル語として誤認されないよう除外
     "polo", "ralph", "lauren", "north", "face", "purple", "label",
     "comme", "des", "garcons", "united", "arrows", "new", "balance",
 }
@@ -185,7 +184,6 @@ def extract_image_signature(img_url: str):
             return None
 
         im = Image.open(io.BytesIO(res.content)).convert("RGB")
-        # 形状・シルエット比較用に 16x16 グレースケールベクトルを作成
         gray = im.resize((16, 16)).convert("L")
         pixels = list(gray.getdata())
         mean_val = sum(pixels) / len(pixels)
@@ -496,7 +494,6 @@ def evaluate_same_item_match(
     code_match = len(matched_codes) >= 1
     image_key_match = bool(source_img_key and img_key and source_img_key == img_key)
     visual_sim_match = img_sim >= IMAGE_SIMILARITY_THRESHOLD
-    # モデル一致は「ブランド一致」かつ「具体的なモデル語/型番語が1つ以上一致」する場合のみ
     model_match = bool(brand_match and len(matched_models) >= 1)
 
     matched = bool(code_match or image_key_match or visual_sim_match or model_match)
@@ -530,7 +527,6 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     matched_prices = []
     best_match = None
 
-    # 画像比較は上位15件までに絞って速度を維持
     for idx, (price, url, text_lower, img_key, cand_img_url) in enumerate(yahoo_items):
         sig_to_use = source_img_sig if idx < 15 else None
         ev = evaluate_same_item_match(
@@ -708,7 +704,7 @@ def main() -> None:
     shop_label = f"店舗コード:{SHOP_CODE}" if SHOP_CODE else "全店舗対象（河合町に実店舗なしのため）"
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
-        f"対象: {shop_label}"
+        f"対象: {shop_label} / 最大{MAX_PAGES}ページ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
