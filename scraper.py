@@ -1,11 +1,19 @@
 import builtins
+import io
 import json
+import math
 import os
 import re
 import time
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
+
+try:
+    from PIL import Image
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
 
 # すべての print をリアルタイム出力（flush=True）にする
 _orig_print = builtins.print
@@ -21,7 +29,7 @@ def print(*args, **kwargs):
 # ==============================================================================
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 BASE_TARGET_URL = "https://www.trefac.jp/store/search_result.html?srchword="
-SHOP_CODE = os.environ.get("TREFAC_SHOP_CODE", "").strip()  # 特定店舗に絞る場合はコードを指定
+SHOP_CODE = os.environ.get("TREFAC_SHOP_CODE", "").strip()
 
 NOTIFIED_CACHE_FILE = "notified_urls.json"
 CHECKED_URLS_FILE = "checked_urls.json"
@@ -31,15 +39,16 @@ CHECKED_URLS_FILE = "checked_urls.json"
 # ==============================================================================
 MAX_BUY_PRICE = 10000               # トレファク仕入値の上限（10,000円以下）
 TARGET_PROFIT_DIFF = 5000           # 強調タグを出す目標差額（5,000円以上）
-MIN_PRICE_DIFF = 2000               # 利益候補とする最低差額（2,000円以上）
+MIN_PRICE_DIFF = 3000               # 利益候補とする最低差額（3,000円以上）
 
 MIN_PROFIT_ITEMS_FOUND = 10         # 目標ライン（10件以上）
-MAX_NOTIFY_ITEMS = 30               # Discordに送る最大件数（制限なし方針に合わせ大きめに確保）
+MAX_NOTIFY_ITEMS = 30               # Discordに送る最大件数
 
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
-MAX_NEW_CHECKS_PER_RUN = 450        # 1回の実行で新規調査する上限件数
-MAX_PAGES = 250                     # 直近1日の新着・変化が集中する前方ページを優先探索
-YAHOO_SLEEP_SEC = 0.45              # Yahoo!フリマ429防止のための待機秒数
+MAX_NEW_CHECKS_PER_RUN = 350        # 429を抑えつつ探索する新規調査上限
+MAX_PAGES = 250                     # 新着が集中する前方ページを優先探索
+YAHOO_SLEEP_SEC = 0.75              # Yahoo!フリマ429防止のための待機秒数
+IMAGE_SIMILARITY_THRESHOLD = 0.78   # 画像類似度の採用しきい値（0.0〜1.0）
 
 # ==============================================================================
 # HTTPヘッダ・除外/無視ワード定義（色・大きさ・サイズは無視、ノイズ/原産国/表ラベル除外）
@@ -71,23 +80,22 @@ ALL_CATEGORY_WORDS = {
 }
 
 IGNORED_ATTR_AND_NOISE_WORDS = {
-    # 原産国・製造国表記
     "イタリア製", "日本製", "中国製", "韓国製", "ベトナム製", "アメリカ製", "米国製",
     "フランス製", "スペイン製", "ドイツ製", "インド製", "トルコ製", "タイ製", "台湾製",
-    # 詳細表ラベル・UI文言
     "アイテム", "アイテム名", "ブランド名", "性別", "カテゴリ", "送料", "コンディション", "付属品",
     "カラー", "素材", "製造国", "状態", "サイズ", "参考サイズ", "実寸", "全長", "特になし",
     "税込", "税抜", "円", "ポイント", "獲得", "詳細", "カートに入れる",
-    # 状態・性別・サイズ・大きさ（同一判定で無視）
     "メンズ", "レディース", "キッズ", "ユニセックス", "中古", "中古品", "美品", "新品", "未使用",
     "xxs", "xs", "s", "m", "l", "xl", "xxl", "free", "f", "sale", "new", "size", "cm", "mm",
     "ビッグ", "オーバーサイズ", "ミニ", "スモール", "ミディアム", "ラージ", "コンパクト",
-    # 色表記（色は無視して同一商品として扱う）
     "ブラック", "ホワイト", "ネイビー", "グレー", "ベージュ", "ブラウン", "レッド", "ブルー",
     "グリーン", "イエロー", "ピンク", "パープル", "オレンジ", "ゴールド", "シルバー",
     "黒", "白", "紺", "灰", "茶", "赤", "青", "緑", "黄", "桃", "紫", "橙", "金", "銀",
     "black", "white", "navy", "gray", "grey", "beige", "brown", "red", "blue",
     "green", "yellow", "pink", "purple", "orange", "gold", "silver",
+    # よく出るブランド語の一部がモデル語として誤認されないよう除外
+    "polo", "ralph", "lauren", "north", "face", "purple", "label",
+    "comme", "des", "garcons", "united", "arrows", "new", "balance",
 }
 
 SOLD_OUT_PATTERN = re.compile(
@@ -98,6 +106,8 @@ SOLD_OUT_PATTERN = re.compile(
 UI_PHRASE_PATTERN = re.compile(
     r"(?:ログイン|ログアウト|新規会員登録|会員登録|マイページ|お気に入り|店舗検索|利用規約|トレジャーファクトリー|アイテム説明|ご購入時の注意点|タグ表記サイズ|計測サイズ|カートに入れる)"
 )
+
+_IMAGE_FEATURE_CACHE = {}
 
 
 # ==============================================================================
@@ -157,6 +167,44 @@ def build_page_url(base_url: str, page_num: int) -> str:
         query["shop"] = [SHOP_CODE]
     new_query = urllib.parse.urlencode(query, doseq=True)
     return urllib.parse.unquote(urllib.parse.urlunparse(parsed._replace(query=new_query)))
+
+
+# ==============================================================================
+# 画像特徴抽出・類似度計算（見た目の同一性を判定）
+# ==============================================================================
+def extract_image_signature(img_url: str):
+    if not HAS_PIL or not img_url:
+        return None
+    if img_url in _IMAGE_FEATURE_CACHE:
+        return _IMAGE_FEATURE_CACHE[img_url]
+
+    try:
+        res = requests.get(img_url, headers=HEADERS, timeout=3.5)
+        if res.status_code != 200 or not res.content:
+            _IMAGE_FEATURE_CACHE[img_url] = None
+            return None
+
+        im = Image.open(io.BytesIO(res.content)).convert("RGB")
+        # 形状・シルエット比較用に 16x16 グレースケールベクトルを作成
+        gray = im.resize((16, 16)).convert("L")
+        pixels = list(gray.getdata())
+        mean_val = sum(pixels) / len(pixels)
+        vec = [(p - mean_val) for p in pixels]
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        unit_vec = [v / norm for v in vec]
+
+        _IMAGE_FEATURE_CACHE[img_url] = unit_vec
+        return unit_vec
+    except Exception:
+        _IMAGE_FEATURE_CACHE[img_url] = None
+        return None
+
+
+def calc_image_similarity(sig_a, sig_b) -> float:
+    if not sig_a or not sig_b or len(sig_a) != len(sig_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(sig_a, sig_b))
+    return max(0.0, min(1.0, dot))
 
 
 # ==============================================================================
@@ -398,9 +446,11 @@ def extract_yahoo_items_from_html(html_text: str) -> list:
         if 500 <= val <= 300000:
             img = a.select_one("img") or (a.parent.select_one("img") if a.parent else None)
             img_src = (img.get("data-src") or img.get("src") or "") if img else ""
+            if img_src and not img_src.startswith("http"):
+                img_src = f"https:{img_src}" if img_src.startswith("//") else f"https://paypayfleamarket.yahoo.co.jp{img_src}"
             img_key = normalize_image_key(img_src)
             seen_urls.add(full_url)
-            items.append((val, full_url, text.lower(), img_key))
+            items.append((val, full_url, text.lower(), img_key, img_src))
 
     return items
 
@@ -421,41 +471,50 @@ def calc_trimmed_median(prices: list) -> int:
 def evaluate_same_item_match(
     text_lower: str,
     img_key: str,
+    cand_img_url: str,
     source_cat: str,
     brand: str,
     model_tokens: list,
     codes: list,
     source_img_key: str,
+    source_img_sig,
 ) -> dict:
     cand_cat = detect_category_group(text_lower)
     cat_mismatch = bool(source_cat and cand_cat and source_cat != cand_cat)
-    cat_match = bool(source_cat and cand_cat and source_cat == cand_cat)
+    if cat_mismatch:
+        return {"cand_cat": cand_cat, "cat_mismatch": True, "matched": False, "match_type": ""}
 
     matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
     brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
-    matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
+    matched_models = [m for m in model_tokens if len(m) >= 3 and m.lower() in text_lower]
 
-    code_match = bool(not cat_mismatch and len(matched_codes) >= 1)
-    image_match = bool(not cat_mismatch and source_img_key and img_key and source_img_key == img_key)
-    model_match = bool(not cat_mismatch and brand_match and len(matched_models) >= 1)
-    brand_cat_match = bool(not cat_mismatch and brand_match and cat_match)
+    img_sim = 0.0
+    if source_img_sig and cand_img_url:
+        cand_sig = extract_image_signature(cand_img_url)
+        img_sim = calc_image_similarity(source_img_sig, cand_sig)
 
-    matched = bool(code_match or image_match or model_match or brand_cat_match)
+    code_match = len(matched_codes) >= 1
+    image_key_match = bool(source_img_key and img_key and source_img_key == img_key)
+    visual_sim_match = img_sim >= IMAGE_SIMILARITY_THRESHOLD
+    # モデル一致は「ブランド一致」かつ「具体的なモデル語/型番語が1つ以上一致」する場合のみ
+    model_match = bool(brand_match and len(matched_models) >= 1)
+
+    matched = bool(code_match or image_key_match or visual_sim_match or model_match)
 
     if code_match:
         match_type = f"型番一致({','.join(matched_codes[:2])})"
-    elif image_match:
-        match_type = "見た目同一(画像一致)"
+    elif image_key_match:
+        match_type = "画像キー一致"
+    elif visual_sim_match:
+        match_type = f"画像類似一致({img_sim:.2f})"
     elif model_match:
         match_type = f"モデル一致({','.join(matched_models[:2])})"
-    elif brand_cat_match:
-        match_type = f"ブランド+カテゴリ一致({brand}/{cand_cat})"
     else:
         match_type = ""
 
     return {
         "cand_cat": cand_cat,
-        "cat_mismatch": cat_mismatch,
+        "cat_mismatch": False,
         "matched": matched,
         "match_type": match_type,
     }
@@ -466,13 +525,24 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     brand, model_tokens = extract_brand_and_model_tokens(source_title, detail_hint)
     source_cat = detect_category_group(f"{source_title} {detail_hint}")
     source_img_key = normalize_image_key(source_image_url)
+    source_img_sig = extract_image_signature(source_image_url) if HAS_PIL else None
 
     matched_prices = []
     best_match = None
 
-    for price, url, text_lower, img_key in yahoo_items:
+    # 画像比較は上位15件までに絞って速度を維持
+    for idx, (price, url, text_lower, img_key, cand_img_url) in enumerate(yahoo_items):
+        sig_to_use = source_img_sig if idx < 15 else None
         ev = evaluate_same_item_match(
-            text_lower, img_key, source_cat, brand, model_tokens, codes, source_img_key
+            text_lower,
+            img_key,
+            cand_img_url,
+            source_cat,
+            brand,
+            model_tokens,
+            codes,
+            source_img_key,
+            sig_to_use,
         )
         if not ev["matched"]:
             continue
@@ -499,8 +569,8 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         time.sleep(YAHOO_SLEEP_SEC)
         res = requests.get(url, headers=HEADERS, timeout=4.5)
         if res.status_code == 429:
-            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため3秒待機）")
-            time.sleep(3.0)
+            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため5秒待機）")
+            time.sleep(5.0)
             res = requests.get(url, headers=HEADERS, timeout=4.5)
 
         if res.status_code != 200:
@@ -574,12 +644,12 @@ def format_discord_card(
     rank: int,
     total: int,
 ) -> str:
-    tag = "🔥 5,000円以上差額！" if trefac_cheaper_by >= TARGET_PROFIT_DIFF else "✨ 2,000円以上利益候補！"
+    tag = "🔥 5,000円以上差額！" if trefac_cheaper_by >= TARGET_PROFIT_DIFF else "✨ 3,000円以上利益候補！"
     diff_text = format_diff_str(trefac_cheaper_by)
 
     lines = [
         f"🚨 トレファク新着仕入候補 ({rank}/{total})",
-        f"{title}  🟢 同一商品/見た目一致 {tag}".strip(),
+        f"{title}  🟢 同一商品/画像一致 {tag}".strip(),
         f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: Yahoo!フリマ一致中央値）",
         f"📊 一致中央値: {yahoo_sold:,}円（検索語: {used_kw}）",
         f"🔗 トレファク: {full_url}",
@@ -643,7 +713,7 @@ def main() -> None:
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
         f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・"
-        f"型番/モデル一致または見た目同一（色・大きさ・サイズ無視）・{MIN_PROFIT_ITEMS_FOUND}件以上目標（最大{MAX_RUN_SECONDS}秒）"
+        f"型番/モデル/画像一致（色・大きさ・サイズ無視）・{MIN_PROFIT_ITEMS_FOUND}件以上目標（最大{MAX_RUN_SECONDS}秒）"
     )
 
     profit_candidates = []
