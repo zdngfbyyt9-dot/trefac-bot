@@ -47,8 +47,8 @@ MAX_NOTIFY_ITEMS = 30               # Discordに送る最大件数
 MAX_RUN_SECONDS = 540               # 1回の実行上限時間（9分＝540秒）
 MAX_NEW_CHECKS_PER_RUN = 350        # 429を抑えつつ探索する新規調査上限
 MAX_PAGES = 1000                    # 1ページ目から順に探索する最大ページ数
-YAHOO_SLEEP_SEC = 0.75              # Yahoo!フリマ429防止のための待機秒数
-IMAGE_SIMILARITY_THRESHOLD = 0.78   # 画像類似度の採用しきい値（0.0〜1.0）
+YAHOO_SLEEP_SEC = 0.65              # Yahoo!フリマ429防止のための待機秒数
+IMAGE_SIMILARITY_THRESHOLD = 0.65   # 画像類似度の採用しきい値
 
 # ==============================================================================
 # HTTPヘッダ・除外/無視ワード定義（色・大きさ・サイズは無視、ノイズ/原産国/表ラベル除外）
@@ -93,8 +93,6 @@ IGNORED_ATTR_AND_NOISE_WORDS = {
     "黒", "白", "紺", "灰", "茶", "赤", "青", "緑", "黄", "桃", "紫", "橙", "金", "銀",
     "black", "white", "navy", "gray", "grey", "beige", "brown", "red", "blue",
     "green", "yellow", "pink", "purple", "orange", "gold", "silver",
-    "polo", "ralph", "lauren", "north", "face", "purple", "label",
-    "comme", "des", "garcons", "united", "arrows", "new", "balance",
 }
 
 SOLD_OUT_PATTERN = re.compile(
@@ -125,13 +123,6 @@ def normalize_item_url(url: str) -> str:
     u = u.replace("http://www.trefac.jp/smartphone/store/", "https://www.trefac.jp/store/")
     u = u.split("?")[0].rstrip("/")
     return u
-
-
-def build_google_search_url(query_text: str) -> str:
-    q = (query_text or "").strip()
-    if not q:
-        return ""
-    return f"https://www.google.com/search?q={urllib.parse.quote(q)}"
 
 
 def normalize_image_key(img_url: str) -> str:
@@ -181,7 +172,7 @@ def build_page_url(base_url: str, page_num: int) -> str:
 
 
 # ==============================================================================
-# 画像特徴抽出・類似度計算（見た目の同一性を判定）
+# 画像特徴抽出・類似度計算
 # ==============================================================================
 def extract_image_signature(img_url: str):
     if not HAS_PIL or not img_url:
@@ -358,18 +349,16 @@ def build_search_keyword(base_title: str, detail_hint: str = "") -> str:
     return kw[:45]
 
 
-def build_yahoo_fleamarket_search_url(keyword: str, sold_only: bool = True) -> str:
+def build_yahoo_fleamarket_search_url(keyword: str) -> str:
     q = clean_search_keyword(keyword)
     if not q:
         return ""
     encoded = urllib.parse.quote(q)
-    if sold_only:
-        return f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}?isSold=1"
     return f"https://paypayfleamarket.yahoo.co.jp/search/{encoded}"
 
 
 # ==============================================================================
-# トレファク商品詳細・売り切れ判定・相場取得（Yahoo!フリマは売れた履歴優先）
+# トレファク商品詳細・売り切れ判定・相場取得
 # ==============================================================================
 def is_trefac_sold_out(text: str, soup=None) -> bool:
     if SOLD_OUT_PATTERN.search(text or ""):
@@ -432,17 +421,7 @@ def fetch_trefac_detail_info(item_element, item_page_url: str) -> tuple:
     return image_url, " ".join(hints[:10]), False
 
 
-def is_yahoo_item_sold(a_tag, parent_text: str, own_text: str) -> bool:
-    combined = f"{own_text} {parent_text}".strip()
-    if YAHOO_SOLD_PATTERN.search(combined):
-        return True
-    container = a_tag.parent if a_tag.parent else a_tag
-    if container and container.select_one("[class*='sold'], [class*='Sold'], [data-testid*='sold']"):
-        return True
-    return False
-
-
-def extract_yahoo_items_from_html(html_text: str, prefer_sold: bool = True) -> list:
+def extract_yahoo_items_from_html(html_text: str) -> list:
     soup = BeautifulSoup(html_text, "html.parser")
     sold_items = []
     other_items = []
@@ -473,14 +452,14 @@ def extract_yahoo_items_from_html(html_text: str, prefer_sold: bool = True) -> l
                 img_src = f"https:{img_src}" if img_src.startswith("//") else f"https://paypayfleamarket.yahoo.co.jp{img_src}"
             img_key = normalize_image_key(img_src)
             seen_urls.add(full_url)
-            row = (val, full_url, text.lower(), img_key, img_src)
-            if is_yahoo_item_sold(a, parent_text, own_text):
+            is_sold = bool(YAHOO_SOLD_PATTERN.search(f"{own_text} {parent_text}"))
+            row = (val, full_url, text.lower(), img_key, img_src, is_sold)
+            if is_sold:
                 sold_items.append(row)
             else:
                 other_items.append(row)
 
-    if prefer_sold and sold_items:
-        return sold_items
+    # 売れた履歴を前に並べつつ、取れない場合も候補が消えないように全件返す
     return sold_items + other_items
 
 
@@ -501,6 +480,7 @@ def evaluate_same_item_match(
     text_lower: str,
     img_key: str,
     cand_img_url: str,
+    is_sold: bool,
     source_cat: str,
     brand: str,
     model_tokens: list,
@@ -515,7 +495,7 @@ def evaluate_same_item_match(
 
     matched_codes = [c for c in codes if len(c) >= 4 and c.lower() in text_lower]
     brand_match = bool(brand and len(brand) >= 2 and brand.lower() in text_lower)
-    matched_models = [m for m in model_tokens if len(m) >= 3 and m.lower() in text_lower]
+    matched_models = [m for m in model_tokens if len(m) >= 2 and m.lower() in text_lower]
 
     img_sim = 0.0
     if source_img_sig and cand_img_url:
@@ -528,15 +508,16 @@ def evaluate_same_item_match(
     model_match = bool(brand_match and len(matched_models) >= 1)
 
     matched = bool(code_match or image_key_match or visual_sim_match or model_match)
+    sold_prefix = "売れた履歴・" if is_sold else ""
 
-    if visual_sim_match:
-        match_type = f"売れた履歴・画像一致({img_sim:.2f})"
+    if code_match:
+        match_type = f"{sold_prefix}型番一致({','.join(matched_codes[:2])})"
     elif image_key_match:
-        match_type = "売れた履歴・画像キー一致"
-    elif code_match:
-        match_type = f"売れた履歴・型番一致({','.join(matched_codes[:2])})"
+        match_type = f"{sold_prefix}画像キー一致"
+    elif visual_sim_match:
+        match_type = f"{sold_prefix}画像類似一致({img_sim:.2f})"
     elif model_match:
-        match_type = f"売れた履歴・モデル一致({','.join(matched_models[:2])})"
+        match_type = f"{sold_prefix}モデル一致({','.join(matched_models[:2])})"
     else:
         match_type = ""
 
@@ -558,12 +539,13 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     matched_prices = []
     best_match = None
 
-    for idx, (price, url, text_lower, img_key, cand_img_url) in enumerate(yahoo_items):
-        sig_to_use = source_img_sig if idx < 20 else None
+    for idx, (price, url, text_lower, img_key, cand_img_url, is_sold) in enumerate(yahoo_items):
+        sig_to_use = source_img_sig if idx < 15 else None
         ev = evaluate_same_item_match(
             text_lower,
             img_key,
             cand_img_url,
+            is_sold,
             source_cat,
             brand,
             model_tokens,
@@ -580,7 +562,7 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
     if matched_prices:
         med = calc_trimmed_median(matched_prices)
         best_price, best_url, mtype = best_match
-        best_info = f"{best_url} （売れた候補 {best_price:,}円 / 売れた一致中央値 {med:,}円 / ✅{mtype}）"
+        best_info = f"{best_url} （代表候補 {best_price:,}円 / 一致中央値 {med:,}円 / ✅{mtype}）"
         return med, best_info, True, False
 
     return 0, "", False, False
@@ -588,7 +570,7 @@ def evaluate_yahoo_candidates(yahoo_items: list, source_title: str, detail_hint:
 
 def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_url: str) -> tuple:
     kw = build_search_keyword(base_title, detail_hint)
-    url = build_yahoo_fleamarket_search_url(kw, sold_only=True)
+    url = build_yahoo_fleamarket_search_url(kw)
     if not url:
         return 0, "", False, False, kw
 
@@ -596,20 +578,20 @@ def get_yahoo_fleamarket_data(base_title: str, detail_hint: str, source_image_ur
         time.sleep(YAHOO_SLEEP_SEC)
         res = requests.get(url, headers=HEADERS, timeout=4.5)
         if res.status_code == 429:
-            print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status=429（レート制限のため5秒待機）")
-            time.sleep(5.0)
+            print(f"   -> yahoo_fleamarket kw='{kw}' status=429（レート制限のため4秒待機）")
+            time.sleep(4.0)
             res = requests.get(url, headers=HEADERS, timeout=4.5)
 
         if res.status_code != 200:
-            print(f"   -> yahoo_fleamarket(sold) kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
+            print(f"   -> yahoo_fleamarket kw='{kw}' status={res.status_code}, hits=0, matched_med=0")
             return 0, "", False, False, kw
 
-        yahoo_items = extract_yahoo_items_from_html(res.text, prefer_sold=True)
+        yahoo_items = extract_yahoo_items_from_html(res.text)
         med, best_info, has_match, is_diff_cat = evaluate_yahoo_candidates(
             yahoo_items, base_title, detail_hint, source_image_url
         )
         print(
-            f"   -> yahoo_fleamarket(sold) kw='{kw}' status=200, "
+            f"   -> yahoo_fleamarket kw='{kw}' status=200, "
             f"hits={len(yahoo_items)}, matched_med={med}, match={has_match}"
         )
         return med, best_info, has_match, is_diff_cat, kw
@@ -656,7 +638,7 @@ def format_diff_str(diff_val: int) -> str:
 
 
 # ==============================================================================
-# Discord通知整形・送信（トレファクはGoogle経由URLで送る）
+# Discord通知整形・送信
 # ==============================================================================
 def format_discord_card(
     title: str,
@@ -673,19 +655,18 @@ def format_discord_card(
 ) -> str:
     tag = "🔥 5,000円以上差額！" if trefac_cheaper_by >= TARGET_PROFIT_DIFF else "✨ 3,000円以上利益候補！"
     diff_text = format_diff_str(trefac_cheaper_by)
-    trefac_google_url = build_google_search_url(f"{full_url} {title}")
 
     lines = [
         f"🚨 トレファク仕入候補 ({rank}/{total})",
-        f"{title}  🟢 売れた履歴・画像一致 {tag}".strip(),
-        f"💰 トレファク {buy_price:,}円 → 売れた相場より {diff_text}（基準: Yahoo!フリマ売れた一致中央値）",
-        f"📊 売れた一致中央値: {yahoo_sold:,}円（検索語: {used_kw}）",
-        f"🔗 トレファク(Google): {trefac_google_url}",
+        f"{title}  🟢 同一商品一致 {tag}".strip(),
+        f"💰 トレファク {buy_price:,}円 → 相場より {diff_text}（基準: Yahoo!フリマ一致中央値）",
+        f"📊 一致中央値: {yahoo_sold:,}円（検索語: {used_kw}）",
+        f"🔗 トレファク: {full_url}",
     ]
     if yahoo_best_info:
-        lines.append(f"🛒 Yahoo売れた候補: {yahoo_best_info}")
+        lines.append(f"🛒 Yahoo候補: {yahoo_best_info}")
     if yahoo_search_url:
-        lines.append(f"🔍 Yahoo売れた一覧: {yahoo_search_url}")
+        lines.append(f"🔍 Yahoo一覧: {yahoo_search_url}")
     if image_url:
         lines.append(f"🖼 画像: {image_url}")
 
@@ -733,15 +714,15 @@ def main() -> None:
     notified_urls = load_url_set(NOTIFIED_CACHE_FILE, cap=30000)
     checked_urls = load_url_set(CHECKED_URLS_FILE, cap=30000)
 
-    shop_label = f"店舗コード:{SHOP_CODE}" if SHOP_CODE else "全店舗対象（河合町に実店舗なしのため）"
+    shop_label = f"店舗コード:{SHOP_CODE}" if SHOP_CODE else "全店舗対象"
     print(
         f"通知済み履歴: {len(notified_urls)}件 / 調査済み履歴: {len(checked_urls)}件 / "
         f"対象: {shop_label} / 最大{MAX_PAGES}ページ"
     )
     print(f"DISCORD_WEBHOOK 設定状態: {'あり' if WEBHOOK_URL.startswith('http') else '未設定/不正'}")
     print(
-        f"条件: 仕入{MAX_BUY_PRICE:,}円以下・売れた差額{MIN_PRICE_DIFF:,}円以上・"
-        f"売れた履歴の画像/型番/モデル一致（色・大きさ・サイズ無視）・{MIN_PROFIT_ITEMS_FOUND}件以上目標（最大{MAX_RUN_SECONDS}秒）"
+        f"条件: 仕入{MAX_BUY_PRICE:,}円以下・差額{MIN_PRICE_DIFF:,}円以上・"
+        f"型番/モデル/画像一致（色・大きさ・サイズ無視）・{MIN_PROFIT_ITEMS_FOUND}件以上目標（最大{MAX_RUN_SECONDS}秒）"
     )
 
     profit_candidates = []
@@ -840,7 +821,7 @@ def main() -> None:
                         "yahoo_sold": yahoo_sold,
                         "full_url": full_url,
                         "yahoo_best_info": yahoo_best_info,
-                        "yahoo_search_url": build_yahoo_fleamarket_search_url(used_kw, sold_only=True),
+                        "yahoo_search_url": build_yahoo_fleamarket_search_url(used_kw),
                         "image_url": image_url,
                     }
                     profit_candidates.append((trefac_cheaper_by, card_payload))
